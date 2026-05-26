@@ -26,6 +26,7 @@ use super::hooks::{NoopHooks, RitualHooks, WorkspaceError};
 use super::llm::{LlmClient, ToolDefinition};
 use super::scope::default_scope_for_phase;
 use super::skill_loader::{load_skill, SkillFilePolicy};
+use super::contract::{verify_contract, PhaseArtifactContract, SubstitutionContext};
 use super::work_unit::WorkUnit;
 use super::state_machine::{
     RitualAction, RitualEvent, RitualState, RitualPhase, ImplementStrategy, SkillFailureReason,
@@ -822,6 +823,15 @@ impl V2Executor {
 
                     info!(skill = name, "Skill completed successfully");
                     let artifacts = artifact_strings(&diff);
+
+                    // ISS-063 Phase B — gate SkillCompleted on
+                    // expected_artifacts contract.
+                    if let Some(failure) =
+                        self.check_artifact_contract(name, &loaded_skill, state)
+                    {
+                        return failure;
+                    }
+
                     let completed = RitualEvent::SkillCompleted {
                         phase: name.to_string(),
                         artifacts,
@@ -831,13 +841,23 @@ impl V2Executor {
                 }
 
                 info!(skill = name, "Skill completed successfully");
+                let artifacts: Vec<String> = result
+                    .artifacts_created
+                    .iter()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .collect();
+
+                // ISS-063 Phase B — gate SkillCompleted on
+                // expected_artifacts contract (fallback / no-diff branch).
+                if let Some(failure) =
+                    self.check_artifact_contract(name, &loaded_skill, state)
+                {
+                    return failure;
+                }
+
                 let completed = RitualEvent::SkillCompleted {
                     phase: name.to_string(),
-                    artifacts: result
-                        .artifacts_created
-                        .iter()
-                        .map(|p| p.to_string_lossy().to_string())
-                        .collect(),
+                    artifacts,
                 };
                 let event = self.maybe_run_self_review(name, state, completed).await;
                 apply_implement_status_gate(name, event, implement_status)
@@ -849,6 +869,65 @@ impl V2Executor {
                     error: e.to_string(),
                     reason: None,
                 }
+            }
+        }
+    }
+
+    /// ISS-063 Phase B — verify the skill's `expected_artifacts:` contract
+    /// against the filesystem state, returning `Some(SkillFailed {
+    /// reason: ContractInvalid { ... }, ... })` on violation or `None`
+    /// when the contract is satisfied (or the skill declared no
+    /// contract).
+    ///
+    /// Called from `run_skill` immediately before each `SkillCompleted`
+    /// emit point. The check is gating: a violation prevents the phase
+    /// from being marked completed, closing the phantom-state loophole
+    /// (ISS-063 root cause) where a skill could "succeed" without
+    /// writing the artifacts it declared.
+    ///
+    /// Note: `verify_contract` reads the filesystem directly via
+    /// `target_root` (the workspace root), so this is independent of
+    /// the LLM-reported `artifacts` list. The two channels diverging
+    /// is itself a contract violation surface.
+    fn check_artifact_contract(
+        &self,
+        skill_name: &str,
+        loaded_skill: &super::skill_loader::LoadedSkill,
+        state: &RitualState,
+    ) -> Option<RitualEvent> {
+        // Skills without `expected_artifacts:` are pre-contract / legacy
+        // and pass through unchanged.
+        let contract = match PhaseArtifactContract::from_skill(loaded_skill, skill_name) {
+            Some(c) => c,
+            None => return None,
+        };
+
+        let ctx = SubstitutionContext::from_state(state);
+        let target_root = self.config.project_root.as_path();
+
+        match verify_contract(&contract, target_root, &ctx) {
+            Ok(()) => None,
+            Err(violation) => {
+                warn!(
+                    skill = skill_name,
+                    kind = ?violation.kind,
+                    offending = violation.offending.len(),
+                    "Artifact contract violated; phase will not be marked completed"
+                );
+                Some(RitualEvent::SkillFailed {
+                    phase: skill_name.to_string(),
+                    error: format!(
+                        "Artifact contract violated ({:?}): {} offending path(s) of {} expected",
+                        violation.kind,
+                        violation.offending.len(),
+                        violation.expected.len(),
+                    ),
+                    reason: Some(SkillFailureReason::ContractInvalid {
+                        kind: violation.kind,
+                        expected: violation.expected,
+                        offending: violation.offending,
+                    }),
+                })
             }
         }
     }
@@ -2239,6 +2318,34 @@ pub async fn run_ritual(
     // record pid, adapter id, host info — facts that don't change during
     // the run.
     hooks.stamp_metadata(&mut state);
+
+    // ── Step 2.5: ISS-063 pre-Start state-persist gate ──
+    //
+    // Closes the "phantom-state" failure mode (ISS-063): without this
+    // gate, `run_ritual` would emit phase-progress notifications and
+    // return a `RitualOutcome` containing `state.id` to embedders, but
+    // the state file might never have been written to disk — leaving
+    // no way to inspect or recover the ritual after the process exits.
+    //
+    // We attempt a `Boundary` persist *before* `Start` is dispatched.
+    // The state machine already has a `(_, StatePersistFailed { kind:
+    // Boundary, .. })` arm that routes to `Escalated` (state_machine.rs
+    // §6.3.3 row 3); we reuse that path by feeding the resulting event
+    // through `transition` once. If the persist failed, we never fire
+    // `Start` and never enter the main event loop — the embedder gets
+    // back an `Escalated` outcome with a clear `error_context`.
+    let pre_start_event = executor
+        .persist_state(&state, super::state_machine::SaveStateKind::Boundary)
+        .await;
+    let (state, _actions) = transition(&state, pre_start_event);
+    if matches!(state.phase, super::state_machine::RitualPhase::Escalated) {
+        warn!(
+            ritual_id = %state.id,
+            error = ?state.error_context,
+            "Pre-Start state persist failed; aborting ritual without entering main loop"
+        );
+        return RitualOutcome::from_state(state);
+    }
 
     // ── Step 3: kick off the state machine with `Start` ──
     let task = state.task.clone();

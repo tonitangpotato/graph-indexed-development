@@ -51,6 +51,22 @@ struct SkillFrontmatter {
     /// File policy declaration. Missing → `SkillFilePolicy::Optional`.
     #[serde(default)]
     file_policy: Option<SkillFilePolicy>,
+    /// ISS-063 Phase A: optional declarative list of artifact templates
+    /// the skill promises to produce on disk after a successful run.
+    /// Each entry is a path template (relative to ritual `target_root`)
+    /// that may contain placeholders like `{feature}`, `{issue}`, `{r}`.
+    /// Placeholder substitution is deferred to `verify_contract` (Phase B);
+    /// the parser stores raw template strings as `PathBuf` here.
+    ///
+    /// Distinguishes three cases:
+    ///   - field absent      → `LoadedSkill.expected_artifacts = None`
+    ///     (legacy / pre-contract; no enforcement)
+    ///   - explicit empty    → `Some(vec![])`
+    ///     (reserved; "skill is contract-aware and produces nothing")
+    ///   - non-empty list    → `Some(vec![...])`
+    ///     (contract enforced post-skill)
+    #[serde(default)]
+    expected_artifacts: Option<Vec<String>>,
 }
 
 /// A loaded skill: prompt text + resolved metadata.
@@ -62,6 +78,21 @@ pub struct LoadedSkill {
     /// `SkillFilePolicy::Optional` when frontmatter is absent or omits
     /// the `file_policy` field.
     pub file_policy: SkillFilePolicy,
+    /// ISS-063 Phase A: files this skill promises to produce on disk
+    /// after a successful run. Each `PathBuf` is a *raw template string*
+    /// (placeholder substitution is deferred to `verify_contract` in
+    /// Phase B).
+    ///
+    /// - `None` → no contract declared (legacy behaviour, no enforcement).
+    /// - `Some(vec)` → contract present; each path (after placeholder
+    ///   substitution and joining with `target_root`) must exist as a
+    ///   non-empty regular file when `run_skill` returns.
+    ///
+    /// **GUARD-1 (design.md §6):** this field MUST be `Option<Vec<_>>`,
+    /// not `Vec<_>`. An empty list (`Some(vec![])`) is reserved to mean
+    /// "skill is contract-aware and explicitly produces nothing" —
+    /// distinct from "skill predates the contract system" (`None`).
+    pub expected_artifacts: Option<Vec<PathBuf>>,
 }
 
 impl LoadedSkill {
@@ -71,6 +102,22 @@ impl LoadedSkill {
         Self {
             prompt: prompt.into(),
             file_policy,
+            expected_artifacts: None,
+        }
+    }
+
+    /// Construct a `LoadedSkill` with an explicit `expected_artifacts`
+    /// list. Used by the frontmatter parser when the skill declares an
+    /// `expected_artifacts:` YAML field, and by tests.
+    pub(crate) fn with_expected_artifacts(
+        prompt: impl Into<String>,
+        file_policy: SkillFilePolicy,
+        expected_artifacts: Option<Vec<PathBuf>>,
+    ) -> Self {
+        Self {
+            prompt: prompt.into(),
+            file_policy,
+            expected_artifacts,
         }
     }
 }
@@ -164,7 +211,17 @@ fn parse_skill_content(content: &str) -> LoadedSkill {
     if let Some((frontmatter, body)) = split_frontmatter(content) {
         let parsed: SkillFrontmatter = serde_yaml::from_str(frontmatter).unwrap_or_default();
         let policy = parsed.file_policy.unwrap_or_default();
-        return LoadedSkill::new(body.to_string(), policy);
+        // ISS-063 Phase A: convert template strings → PathBuf, preserving
+        // the Option/empty-vec distinction (GUARD-1). No placeholder
+        // substitution here — that lives in `verify_contract` (Phase B).
+        let expected_artifacts = parsed
+            .expected_artifacts
+            .map(|v| v.into_iter().map(PathBuf::from).collect());
+        return LoadedSkill::with_expected_artifacts(
+            body.to_string(),
+            policy,
+            expected_artifacts,
+        );
     }
 
     LoadedSkill::new(content.to_string(), SkillFilePolicy::default())
@@ -370,5 +427,58 @@ Body content."#;
         std::env::set_var("HOME", tmp.path());
         let err = load_skill("definitely-not-a-real-skill-xyz", tmp.path()).unwrap_err();
         assert!(err.to_string().contains("Unknown skill"));
+    }
+
+    // ───────────────────────────────────────────────────────────────────
+    // ISS-063 Phase A — U1: expected_artifacts frontmatter parsing
+    // ───────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn expected_artifacts_absent_yields_none() {
+        // Frontmatter present, but no `expected_artifacts:` key →
+        // LoadedSkill.expected_artifacts == None (legacy / pre-contract).
+        let content = "---\nname: foo\nfile_policy: required\n---\nBody";
+        let parsed = parse_skill_content(content);
+        assert_eq!(parsed.expected_artifacts, None);
+    }
+
+    #[test]
+    fn expected_artifacts_empty_list_yields_some_empty() {
+        // Explicit empty list → Some(vec![]). Reserved meaning: "skill
+        // is contract-aware and produces nothing on disk". Distinct
+        // from None per GUARD-1.
+        let content = "---\nname: foo\nexpected_artifacts: []\n---\nBody";
+        let parsed = parse_skill_content(content);
+        assert_eq!(parsed.expected_artifacts, Some(vec![]));
+    }
+
+    #[test]
+    fn expected_artifacts_populated_list_parses_to_pathbufs() {
+        let content = "---\n\
+name: review-design\n\
+file_policy: forbidden\n\
+expected_artifacts:\n  \
+- \".gid/features/{feature}/reviews/design-r{r}.md\"\n  \
+- \".gid/features/{feature}/reviews/design-r{r}.json\"\n\
+---\n\
+Body";
+        let parsed = parse_skill_content(content);
+        assert_eq!(
+            parsed.expected_artifacts,
+            Some(vec![
+                PathBuf::from(".gid/features/{feature}/reviews/design-r{r}.md"),
+                PathBuf::from(".gid/features/{feature}/reviews/design-r{r}.json"),
+            ])
+        );
+    }
+
+    #[test]
+    fn expected_artifacts_preserved_through_parse_skill_content_no_frontmatter() {
+        // No frontmatter at all → the legacy default (None). Belt-and-
+        // suspenders against accidentally treating "no frontmatter" as
+        // "Some(vec![])" in some future refactor.
+        let content = "# No frontmatter\nbody";
+        let parsed = parse_skill_content(content);
+        assert_eq!(parsed.expected_artifacts, None);
     }
 }

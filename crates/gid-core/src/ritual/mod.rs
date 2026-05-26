@@ -28,6 +28,7 @@ pub mod work_unit;
 pub mod graph_phase_mode;
 pub mod hooks;
 pub mod skill_loader;
+pub mod contract;
 
 // Re-export key types
 pub use definition::{

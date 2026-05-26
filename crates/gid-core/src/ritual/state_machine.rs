@@ -7,9 +7,11 @@
 //! Terminal states: Done, Escalated, Cancelled.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use chrono::{DateTime, Utc};
 use super::hooks::CancelReason;
+use super::contract::ContractViolationKind;
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // States
@@ -882,6 +884,25 @@ pub enum SkillFailureReason {
     /// The carried `String` is the raw claim from the skill, preserved
     /// separately from the human-readable `error` field on `SkillFailed`.
     ExplicitClaim(String),
+    /// ISS-063 Phase A: the skill's declarative artifact contract
+    /// (`expected_artifacts:` in `SKILL.md` frontmatter) was not
+    /// satisfied on disk after the runner returned.
+    ///
+    /// `kind` is the severest failure mode across the offending paths
+    /// (`StateFileMissing > Missing > NotRegularFile > Empty`).
+    /// `expected` is the full resolved-path list the contract checked
+    /// (template substituted, joined with `target_root`); `offending`
+    /// is the failing subset.
+    ///
+    /// Phase A only adds the variant. Phase B wires
+    /// `verify_contract` into `run_skill` and the pre-Start gate to
+    /// emit `SkillFailed { reason: Some(ContractInvalid { ... }) }`.
+    /// See `crates/gid-core/src/ritual/contract.rs`.
+    ContractInvalid {
+        kind: ContractViolationKind,
+        expected: Vec<PathBuf>,
+        offending: Vec<PathBuf>,
+    },
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
