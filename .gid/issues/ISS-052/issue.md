@@ -1,11 +1,16 @@
 ---
-id: "ISS-052"
-title: "Rustclaw RitualRunner has parallel action dispatcher that bypasses gid-core V2Executor quality gates"
-status: open
+id: ISS-052
+title: Rustclaw RitualRunner has parallel action dispatcher that bypasses gid-core V2Executor quality gates
+status: done
 priority: P0
 created: 2026-04-26
 severity: critical
-related: ["ISS-038", "ISS-039", "ISS-051", "ISS-054"]
+related:
+- ISS-038
+- ISS-039
+- ISS-051
+- ISS-054
+closed: 2026-04-29
 ---
 # ISS-052 — Rustclaw's parallel ritual dispatcher bypasses V2Executor quality gates
 
@@ -153,6 +158,18 @@ The rustclaw migration runs across 4 graph tasks driven from `design.md` §7.6:
 - **T14 / T16 / T17** — cleanup, integration tests, release.
 
 The T13 → T13a/T13b split was added during T12 implementation when the 17 secondary telegram call sites became visible. See `design.md` §7.1.1.
+
+### LOC reconciliation (2026-04-29 audit)
+
+Closing audit on rustclaw `main` finds `src/ritual_runner.rs` = **1559 lines**, not the 1163 reported at T13b close. Delta = +396 lines accreted between T13b (2026-04-27) and 2026-04-29.
+
+This is **not a dispatcher regression**. Verified:
+
+- `grep -n '^pub struct RitualRunner\|^struct RitualRunner' src/ritual_runner.rs` → 0 hits (struct still gone).
+- `grep -rn file_snapshot rustclaw/src/` → 1 hit at `src/ritual_hooks.rs:430`, inside a doc comment on the `ritualhooks_surface_has_no_skill_dispatch_method` invariant test. No production code calls `file_snapshot` from rustclaw — the comment explicitly states why rustclaw *cannot* bypass the gate. Wording in §"Definition of Done" ("0 file_snapshot hits in rustclaw") should be read as "0 dispatcher hits"; the documentation reference is consistent with the AC's intent.
+- The +396 lines in `ritual_runner.rs` are post-T13b growth in utility helpers (state I/O, registries, `preload_files_with_budget`, etc.) which §7.6/T13b explicitly preserved as the residual surface.
+
+Net AC verdict: 8/8 still pass. Issue closed.
 
 ## Out of scope
 
