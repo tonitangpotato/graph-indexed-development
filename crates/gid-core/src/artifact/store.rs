@@ -277,8 +277,23 @@ impl ArtifactStore {
                     return Ok(());
                 }
             }
-            let artifact = Artifact::load_raw(&self.project_root, &id, kind)?;
-            out.push(artifact);
+            // Tolerate per-file metadata corruption: a single malformed
+            // frontmatter must not abort the whole listing (which would
+            // also kill short-ref resolution for the entire project).
+            // I/O errors and ID validation errors are still fatal — those
+            // signal a structural problem with the .gid/ tree itself.
+            // See gid-rs ISS-067.
+            match Artifact::load_raw(&self.project_root, &id, kind) {
+                Ok(artifact) => out.push(artifact),
+                Err(ArtifactError::Metadata(meta_err)) => {
+                    tracing::warn!(
+                        "skipping artifact {} during listing: malformed metadata: {}",
+                        rel_str,
+                        meta_err
+                    );
+                }
+                Err(other) => return Err(other.into()),
+            }
             Ok(())
         })?;
         // Stable ordering — by id path, ascending.
@@ -994,6 +1009,64 @@ mod tests {
     }
 
     // ----- list / get ----------------------------------------------------
+
+    #[test]
+    fn list_skips_malformed_frontmatter_iss067() {
+        // Regression: a single artifact with invalid frontmatter (e.g. an
+        // unquoted title containing `:`) used to make ArtifactStore::list
+        // abort with a fatal error, which in turn killed every short-ref
+        // resolution (gid_artifact_show / _update) for the whole project.
+        // The fix: skip-and-warn on per-file MalformedFrontmatter; keep
+        // I/O and id errors fatal. See gid-rs ISS-067.
+        let sb = Sandbox::new("iss067_skip");
+        // Bad: unquoted title with embedded colons — invalid YAML mapping.
+        let bad = "---\nissue: ISS-040\ntitle: Foo<C: Borrow<X>> something — design\n---\n\nbody\n";
+        sb.write(".gid/issues/ISS-040/design.md", bad);
+        // Good neighbour that must still be listed.
+        sb.write(
+            ".gid/issues/ISS-080/issue.md",
+            "---\ntitle: clean\n---\n\nbody\n",
+        );
+
+        let store = sb.store();
+        let arts = store
+            .list(None)
+            .expect("list must not abort on per-file malformed frontmatter");
+        // Only the clean file survives; the malformed one is skipped.
+        let ids: Vec<&str> = arts.iter().map(|a| a.id.as_str()).collect();
+        assert!(
+            ids.iter().any(|id| id.ends_with("ISS-080/issue.md")),
+            "clean artifact should be listed, got: {:?}",
+            ids
+        );
+        assert!(
+            !ids.iter().any(|id| id.ends_with("ISS-040/design.md")),
+            "malformed artifact should be skipped, got: {:?}",
+            ids
+        );
+    }
+
+    #[test]
+    fn list_tolerates_double_quoted_colon_iss067() {
+        // Regression: a single artifact with a double-quoted title containing
+        // `::` (e.g. `SqliteGraphStore::get_topic ...`) used to make
+        // ArtifactStore::list abort the entire listing — which in turn broke
+        // every short-ref resolution (gid_artifact_show / _update etc.) for
+        // the project. See gid-rs ISS-067.
+        let sb = Sandbox::new("iss067");
+        let bad = "---\ntitle: \"SqliteGraphStore::get_topic uses self.namespace, breaking ISS-059 namespace propagation end-to-end\"\n---\n\nbody\n";
+        sb.write(".gid/issues/ISS-066/issue.md", bad);
+        sb.write(
+            ".gid/issues/ISS-080/issue.md",
+            "---\ntitle: clean\n---\n\nbody\n",
+        );
+
+        let store = sb.store();
+        let arts = store
+            .list(None)
+            .expect("list must not abort on valid double-quoted titles");
+        assert_eq!(arts.len(), 2, "both artifacts should be listed");
+    }
 
     #[test]
     fn list_empty_corpus_returns_empty_vec() {

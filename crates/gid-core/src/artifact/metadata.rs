@@ -470,6 +470,23 @@ mod tests {
     }
 
     #[test]
+    fn parse_frontmatter_double_quoted_colon_iss067() {
+        // Regression: double-quoted title containing `::` (Rust paths) was
+        // mis-parsed as a YAML mapping with embedded colons, producing
+        // "mapping values are not allowed in this context at line 2 column 26".
+        let body = "---\ntitle: \"SqliteGraphStore::get_topic uses self.namespace\"\n---\n\nbody\n";
+        let (meta, rest) = Metadata::parse(body)
+            .expect("double-quoted title with embedded colons must parse");
+        assert_eq!(meta.len(), 1);
+        let title = meta
+            .get("title")
+            .and_then(|v| v.as_scalar())
+            .expect("title field must be present and scalar");
+        assert_eq!(title, "SqliteGraphStore::get_topic uses self.namespace");
+        assert_eq!(rest, "\nbody\n");
+    }
+
+    #[test]
     fn parse_frontmatter_simple() {
         let body = "---\nfoo: bar\n---\nbody\n";
         let (meta, rest) = Metadata::parse(body).unwrap();
