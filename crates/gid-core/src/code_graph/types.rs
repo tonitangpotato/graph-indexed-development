@@ -118,11 +118,73 @@ impl std::fmt::Display for ExtractReport {
     }
 }
 
+// ═══ Call-graph provenance (ISS-095) ═══
+
+/// How one language's call edges were resolved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum CallResolution {
+    /// Refined by a language server: cross-file method calls are resolved.
+    Lsp,
+    /// Tree-sitter name matching only. Method calls on locals and parameters
+    /// (`x.method()`) are mostly missing or wrong — on gid-rs, 4 of the 5 real
+    /// callers of a module (ISS-093/094).
+    TreeSitter { reason: String },
+}
+
+/// Per-language record of how a code graph's call edges were resolved.
+/// Stored with the graph so a reader can tell an exact graph from a guess.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallGraphProvenance {
+    /// language id (`rust`, `python`, `typescript`) → resolution
+    #[serde(default)]
+    pub languages: std::collections::BTreeMap<String, CallResolution>,
+}
+
+impl CallGraphProvenance {
+    /// Nothing recorded — a graph from before provenance existed, a graph.yml,
+    /// or an extract that never asked. Readers treat it as unrefined.
+    pub fn is_unknown(&self) -> bool {
+        self.languages.is_empty()
+    }
+
+    /// Every language with call edges was refined.
+    pub fn is_exact(&self) -> bool {
+        !self.is_unknown() && self.languages.values().all(|r| *r == CallResolution::Lsp)
+    }
+
+    /// Languages whose call edges are tree-sitter only, with why.
+    pub fn unrefined(&self) -> Vec<(&str, &str)> {
+        self.languages
+            .iter()
+            .filter_map(|(l, r)| match r {
+                CallResolution::TreeSitter { reason } => Some((l.as_str(), reason.as_str())),
+                CallResolution::Lsp => None,
+            })
+            .collect()
+    }
+
+    /// Mark every language present in `graph`'s call edges as tree-sitter
+    /// only, for `reason`. Used when refinement did not run at all.
+    pub fn tree_sitter_only(graph: &CodeGraph, reason: &str) -> Self {
+        let mut p = Self::default();
+        for lang in graph.call_edge_languages() {
+            p.languages
+                .insert(lang, CallResolution::TreeSitter { reason: reason.to_string() });
+        }
+        p
+    }
+}
+
 // ═══ Graph Types ═══
 
 /// A code dependency graph extracted from source files.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CodeGraph {
+    /// How the call edges were resolved, per language. Empty = unknown, which
+    /// every reader must treat as "not refined" (ISS-095).
+    #[serde(default, skip_serializing_if = "CallGraphProvenance::is_unknown")]
+    pub provenance: CallGraphProvenance,
     pub nodes: Vec<CodeNode>,
     pub edges: Vec<CodeEdge>,
     /// Adjacency list: node_id → indices into self.edges (outgoing)
@@ -169,6 +231,37 @@ pub struct CodeNode {
     /// Cyclomatic complexity estimate (branch count + 1)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub complexity: Option<f64>,
+    /// Calls made from this node whose target cannot be named statically
+    /// (ISS-101): `handlers[k](x)`, a project-local name that matches
+    /// nothing, a call on a call's result. Recorded so a missing edge is
+    /// distinguishable from no call at all.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unresolved_calls: Vec<UnresolvedCall>,
+    /// Project functions/classes this node uses as a VALUE, not by calling them
+    /// (stored, passed, assigned): `REG = {"a": f}`, `cb=f`. Such a function
+    /// can be the target of an unresolved call (ISS-101).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub value_refs: Vec<ValueRef>,
+}
+
+/// A use of a project function/class as a value (ISS-101).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValueRef {
+    pub line: usize,
+    pub col: usize,
+    /// The referenced name as written.
+    pub name: String,
+}
+
+/// A call site whose target the extractor could not name (ISS-101).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnresolvedCall {
+    /// 1-based line of the call.
+    pub line: usize,
+    /// 0-based column of the callee expression.
+    pub col: usize,
+    /// Source text of the callee expression (truncated), e.g. `HANDLERS[kind]`.
+    pub expr: String,
 }
 
 impl CodeNode {
@@ -189,6 +282,8 @@ impl CodeNode {
             body_hash: None,
             end_line: None,
             complexity: None,
+            unresolved_calls: Vec::new(),
+            value_refs: Vec::new(),
         }
     }
 
@@ -209,6 +304,8 @@ impl CodeNode {
             body_hash: None,
             end_line: None,
             complexity: None,
+            unresolved_calls: Vec::new(),
+            value_refs: Vec::new(),
         }
     }
 
@@ -230,6 +327,8 @@ impl CodeNode {
             body_hash: None,
             end_line: None,
             complexity: None,
+            unresolved_calls: Vec::new(),
+            value_refs: Vec::new(),
         }
     }
 
@@ -250,6 +349,8 @@ impl CodeNode {
             body_hash: None,
             end_line: None,
             complexity: None,
+            unresolved_calls: Vec::new(),
+            value_refs: Vec::new(),
         }
     }
 
@@ -270,6 +371,8 @@ impl CodeNode {
             body_hash: None,
             end_line: None,
             complexity: None,
+            unresolved_calls: Vec::new(),
+            value_refs: Vec::new(),
         }
     }
 
@@ -290,6 +393,8 @@ impl CodeNode {
             body_hash: None,
             end_line: None,
             complexity: None,
+            unresolved_calls: Vec::new(),
+            value_refs: Vec::new(),
         }
     }
 
@@ -310,6 +415,8 @@ impl CodeNode {
             body_hash: None,
             end_line: None,
             complexity: None,
+            unresolved_calls: Vec::new(),
+            value_refs: Vec::new(),
         }
     }
 
@@ -330,6 +437,8 @@ impl CodeNode {
             body_hash: None,
             end_line: None,
             complexity: None,
+            unresolved_calls: Vec::new(),
+            value_refs: Vec::new(),
         }
     }
 
@@ -353,6 +462,8 @@ impl CodeNode {
             body_hash: None,
             end_line: None,
             complexity: None,
+            unresolved_calls: Vec::new(),
+            value_refs: Vec::new(),
         }
     }
 
@@ -388,6 +499,8 @@ impl CodeNode {
             body_hash: None,
             end_line: None,
             complexity: None,
+            unresolved_calls: Vec::new(),
+            value_refs: Vec::new(),
         }
     }
 }

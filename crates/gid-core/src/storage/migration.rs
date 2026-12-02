@@ -1124,7 +1124,7 @@ nodes:
   - backend
   - p0
   metadata:
-    assignee: potato
+    assignee: alice
     sprint: 3
     estimated_hours: 4.5
 - id: code-fn
@@ -1199,7 +1199,7 @@ edges:
         assert_eq!(sorted_tags, vec!["backend", "p0", "urgent"]);
 
         let meta = storage.get_metadata("task-a").unwrap();
-        assert_eq!(meta.get("assignee"), Some(&serde_json::json!("potato")));
+        assert_eq!(meta.get("assignee"), Some(&serde_json::json!("alice")));
         assert_eq!(meta.get("sprint"), Some(&serde_json::json!(3)));
         assert_eq!(meta.get("estimated_hours"), Some(&serde_json::json!(4.5)));
 
@@ -1291,7 +1291,7 @@ nodes:
   doc_comment: "/// Processes input through the full pipeline.\n/// Returns Output on success."
   body_hash: "a1b2c3d4e5f6"
   node_kind: Function
-  owner: potato
+  owner: alice
   source: code_extract
   repo: gid-rs
   created_at: "2026-04-01T00:00:00Z"
@@ -1375,7 +1375,7 @@ edges:
         assert_eq!(node.node_kind.as_deref(), Some("Function"),
             "PROMOTED_KEY node_kind failed roundtrip");
         // 10. owner
-        assert_eq!(node.owner.as_deref(), Some("potato"),
+        assert_eq!(node.owner.as_deref(), Some("alice"),
             "PROMOTED_KEY owner failed roundtrip");
         // 11. source
         assert_eq!(node.source.as_deref(), Some("code_extract"),
@@ -1538,7 +1538,7 @@ nodes:
         let mut node = Node::new("n1", "Node 1");
         node.file_path = Some("src/main.rs".into()); // promoted
         node.lang = Some("rust".into());              // promoted
-        node.owner = Some("potato".into());           // promoted
+        node.owner = Some("alice".into());           // promoted
         node.tags = vec!["tag1".to_string()];
         node.metadata.insert("custom_key".into(), serde_json::json!("val"));
         node.metadata.insert("extra_info".into(), serde_json::json!(42));
@@ -1559,7 +1559,7 @@ nodes:
             BatchOp::PutNode(n) => {
                 assert_eq!(n.file_path.as_deref(), Some("src/main.rs"));
                 assert_eq!(n.lang.as_deref(), Some("rust"));
-                assert_eq!(n.owner.as_deref(), Some("potato"));
+                assert_eq!(n.owner.as_deref(), Some("alice"));
             }
             _ => panic!("Expected PutNode as first op"),
         }
@@ -1746,7 +1746,7 @@ edges:
         node.doc_comment = Some("///".into());     // 7. doc_comment
         node.body_hash = Some("abc".into());       // 8. body_hash
         node.node_kind = Some("Function".into());  // 9. node_kind
-        node.owner = Some("potato".into());        // 10. owner
+        node.owner = Some("alice".into());        // 10. owner
         node.source = Some("extract".into());      // 11. source
         node.repo = Some("repo".into());           // 12. repo
         node.created_at = Some("2026".into());     // 13. created_at
@@ -1795,7 +1795,7 @@ nodes:
   status: in_progress
   type: feature
   description: OAuth2 implementation
-  assigned_to: potato
+  assigned_to: alice
   priority: 10
   tags:
   - auth
@@ -1817,7 +1817,7 @@ nodes:
   doc_comment: "/// Validates JWT token and extracts claims"
   body_hash: "deadbeef1234"
   node_kind: Function
-  owner: potato
+  owner: alice
   source: code_extract
   repo: my-project
   created_at: "2026-03-15T10:00:00Z"
@@ -1857,7 +1857,7 @@ edges:
         assert_eq!(feature.status, crate::graph::NodeStatus::InProgress);
         assert_eq!(feature.node_type.as_deref(), Some("feature"));
         assert_eq!(feature.description.as_deref(), Some("OAuth2 implementation"));
-        assert_eq!(feature.assigned_to.as_deref(), Some("potato"));
+        assert_eq!(feature.assigned_to.as_deref(), Some("alice"));
         assert_eq!(feature.priority, Some(10));
         // Promoted keys should be None for task nodes
         assert!(feature.file_path.is_none());
@@ -1885,7 +1885,7 @@ edges:
         assert!(code.doc_comment.as_deref().unwrap().contains("Validates JWT"));
         assert_eq!(code.body_hash.as_deref(), Some("deadbeef1234"));
         assert_eq!(code.node_kind.as_deref(), Some("Function"));
-        assert_eq!(code.owner.as_deref(), Some("potato"));
+        assert_eq!(code.owner.as_deref(), Some("alice"));
         assert_eq!(code.source.as_deref(), Some("code_extract"));
         assert_eq!(code.repo.as_deref(), Some("my-project"));
         assert_eq!(code.created_at.as_deref(), Some("2026-03-15T10:00:00Z"));

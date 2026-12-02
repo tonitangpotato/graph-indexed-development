@@ -10,6 +10,9 @@
 //!   in lookups, so existing edges still resolve to the kept node.
 //! - **Duplicate edges** (same `from`/`to`/`relation` triple) — drop extras, keep first.
 //! - **Self-edges** (`from == to`) — always safe to remove.
+//! - **Case-mismatched endpoints** (`ISS-052` when the node is `iss-052`, ISS-061) —
+//!   rewritten to the one existing id that matches ignoring case. Such edges are
+//!   never treated as orphans; if several ids match, the edge is reported only.
 //!
 //! Cycles are NOT auto-repaired: breaking a cycle requires choosing which edge to
 //! drop, which is a domain decision the user must make.
@@ -22,8 +25,49 @@
 //!    [`RepairReport`] with counts. The caller is responsible for persisting (and for
 //!    backing up the DB beforehand).
 
-use crate::graph::Graph;
-use std::collections::HashSet;
+use crate::graph::{Edge, Graph};
+use crate::validator::case_fold_index;
+use std::collections::{HashMap, HashSet};
+
+/// How an edge's endpoints resolve against the node set.
+enum EdgeRefs {
+    /// Both endpoints are existing node ids.
+    Ok,
+    /// Every unresolved endpoint matches exactly one node ignoring case.
+    /// Carries the corrected (from, to).
+    CaseFixable { from: String, to: String },
+    /// No endpoint is truly missing, but at least one matches several ids
+    /// ignoring case.
+    CaseAmbiguous,
+    /// At least one endpoint matches no node at all, even ignoring case.
+    Missing,
+}
+
+fn classify_edge(
+    edge: &Edge,
+    ids: &HashSet<&str>,
+    folded: &HashMap<String, Vec<String>>,
+) -> EdgeRefs {
+    // Some(Some(id)) = fixable to id; Some(None) = ambiguous; None = missing.
+    let resolve = |id: &str| -> Option<Option<String>> {
+        if ids.contains(id) {
+            return Some(Some(id.to_string()));
+        }
+        match folded.get(&id.to_ascii_lowercase()).map(Vec::as_slice) {
+            Some([one]) => Some(Some(one.clone())),
+            Some(many) if many.len() > 1 => Some(None),
+            _ => None,
+        }
+    };
+    if ids.contains(edge.from.as_str()) && ids.contains(edge.to.as_str()) {
+        return EdgeRefs::Ok;
+    }
+    match (resolve(&edge.from), resolve(&edge.to)) {
+        (None, _) | (_, None) => EdgeRefs::Missing,
+        (Some(Some(from)), Some(Some(to))) => EdgeRefs::CaseFixable { from, to },
+        _ => EdgeRefs::CaseAmbiguous,
+    }
+}
 
 /// Node types that are SAFE to auto-remove when orphaned (no edges).
 ///
@@ -50,6 +94,10 @@ pub struct RepairOptions {
     pub duplicate_edges: bool,
     /// Remove self-referential edges (`from == to`).
     pub self_edges: bool,
+    /// Rewrite edge endpoints that differ from exactly one existing node id
+    /// only by case (`ISS-052` → `iss-052`, ISS-061). Ambiguous matches are
+    /// reported, never rewritten.
+    pub case_mismatch: bool,
 }
 
 impl RepairOptions {
@@ -61,6 +109,7 @@ impl RepairOptions {
             duplicate_nodes: true,
             duplicate_edges: true,
             self_edges: true,
+            case_mismatch: true,
         }
     }
 
@@ -71,6 +120,7 @@ impl RepairOptions {
             || self.duplicate_nodes
             || self.duplicate_edges
             || self.self_edges
+            || self.case_mismatch
     }
 }
 
@@ -91,6 +141,13 @@ pub struct RepairPlan {
     /// Orphan nodes that were SKIPPED because their type is not in the safe list.
     /// Reported for transparency; not removed.
     pub skipped_unsafe_orphan_nodes: Vec<(String, String)>, // (id, node_type)
+    /// Edges whose endpoint(s) will be rewritten to the existing node id that
+    /// matches ignoring case. (from, to, relation, new_from, new_to)
+    pub case_mismatch_edges: Vec<(String, String, String, String, String)>,
+    /// Edges whose endpoint matches several existing ids ignoring case.
+    /// Reported only: neither rewritten nor removed as orphans, because the
+    /// relation is real and only its target is unclear. (from, to, relation)
+    pub ambiguous_case_edges: Vec<(String, String, String)>,
 }
 
 impl RepairPlan {
@@ -101,6 +158,7 @@ impl RepairPlan {
             + self.duplicate_node_ids.len()
             + self.duplicate_edges.len()
             + self.self_edges.len()
+            + self.case_mismatch_edges.len()
     }
 
     /// True if the plan would not change the graph.
@@ -111,12 +169,36 @@ impl RepairPlan {
 
 impl std::fmt::Display for RepairPlan {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.is_empty() && self.skipped_unsafe_orphan_nodes.is_empty() {
+        if self.is_empty()
+            && self.skipped_unsafe_orphan_nodes.is_empty()
+            && self.ambiguous_case_edges.is_empty()
+        {
             return write!(f, "✓ Nothing to repair");
         }
 
         let mut lines = Vec::new();
 
+        if !self.case_mismatch_edges.is_empty() {
+            lines.push(format!(
+                "• Rewrite {} edge(s) whose endpoint differs from an existing node only by case",
+                self.case_mismatch_edges.len()
+            ));
+            for (from, to, rel, nf, nt) in self.case_mismatch_edges.iter().take(5) {
+                lines.push(format!("    - {} → {} ({})  ⇒  {} → {}", from, to, rel, nf, nt));
+            }
+            if self.case_mismatch_edges.len() > 5 {
+                lines.push(format!("    ... and {} more", self.case_mismatch_edges.len() - 5));
+            }
+        }
+        if !self.ambiguous_case_edges.is_empty() {
+            lines.push(format!(
+                "ℹ Skipped {} edge(s) whose endpoint matches several node ids ignoring case (fix by hand):",
+                self.ambiguous_case_edges.len()
+            ));
+            for (from, to, rel) in self.ambiguous_case_edges.iter().take(5) {
+                lines.push(format!("    - {} → {} ({})", from, to, rel));
+            }
+        }
         if !self.orphan_edges.is_empty() {
             lines.push(format!(
                 "• Remove {} orphan edge(s) (referencing missing nodes)",
@@ -213,6 +295,13 @@ pub struct RepairReport {
     pub duplicate_nodes_merged: usize,
     pub duplicate_edges_removed: usize,
     pub self_edges_removed: usize,
+    /// Edges whose mis-cased endpoint was rewritten to the real node id.
+    /// Includes rewrites that turned out to duplicate an existing edge and
+    /// were therefore dropped (counted in `case_mismatch_merged` too).
+    pub case_mismatch_rewritten: usize,
+    /// Subset of `case_mismatch_rewritten` that collapsed into an edge that
+    /// already existed under the correct id.
+    pub case_mismatch_merged: usize,
 }
 
 impl RepairReport {
@@ -222,6 +311,7 @@ impl RepairReport {
             + self.duplicate_nodes_merged
             + self.duplicate_edges_removed
             + self.self_edges_removed
+            + self.case_mismatch_rewritten
     }
 }
 
@@ -238,6 +328,17 @@ impl std::fmt::Display for RepairReport {
             ("self-edges", self.self_edges_removed),
         ];
         let mut lines = vec![format!("✓ Applied {} repair(s):", self.total())];
+        if self.case_mismatch_rewritten > 0 {
+            let merged = if self.case_mismatch_merged > 0 {
+                format!(" ({} merged into an existing edge)", self.case_mismatch_merged)
+            } else {
+                String::new()
+            };
+            lines.push(format!(
+                "  • {} case-mismatched edge endpoint(s) rewritten{}",
+                self.case_mismatch_rewritten, merged
+            ));
+        }
         for (name, count) in parts {
             if count > 0 {
                 lines.push(format!("  • {} {} removed", count, name));
@@ -256,13 +357,48 @@ pub fn plan_repair(graph: &Graph, opts: &RepairOptions) -> RepairPlan {
 
     // Index node IDs for lookups
     let node_ids: HashSet<&str> = graph.nodes.iter().map(|n| n.id.as_str()).collect();
+    let folded = case_fold_index(graph);
+
+    // ── Case-mismatched endpoints (ISS-061) ──
+    // Planned whenever the category is on; ambiguous ones are always reported
+    // because they also keep the edge out of the orphan list below.
+    {
+        let mut seen = HashSet::new();
+        for edge in &graph.edges {
+            match classify_edge(edge, &node_ids, &folded) {
+                EdgeRefs::CaseFixable { from, to } if opts.case_mismatch => {
+                    let key = (edge.from.clone(), edge.to.clone(), edge.relation.clone());
+                    if seen.insert(key) {
+                        plan.case_mismatch_edges.push((
+                            edge.from.clone(),
+                            edge.to.clone(),
+                            edge.relation.clone(),
+                            from,
+                            to,
+                        ));
+                    }
+                }
+                EdgeRefs::CaseAmbiguous if opts.case_mismatch || opts.orphan_edges => {
+                    let key = (edge.from.clone(), edge.to.clone(), edge.relation.clone());
+                    if seen.insert(key.clone()) {
+                        plan.ambiguous_case_edges.push(key);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 
     // ── Orphan edges (edges with missing endpoints) ──
+    // An endpoint that exists under a different case is NOT missing: deleting
+    // that edge would destroy a real relation that `case_mismatch` can fix.
     if opts.orphan_edges {
         let mut seen = HashSet::new();
         for edge in &graph.edges {
-            let missing = !node_ids.contains(edge.from.as_str())
-                || !node_ids.contains(edge.to.as_str());
+            let missing = matches!(
+                classify_edge(edge, &node_ids, &folded),
+                EdgeRefs::Missing
+            );
             if missing {
                 let key = (edge.from.clone(), edge.to.clone(), edge.relation.clone());
                 if seen.insert(key.clone()) {
@@ -354,6 +490,36 @@ pub fn plan_repair(graph: &Graph, opts: &RepairOptions) -> RepairPlan {
 pub fn apply_repair(graph: &mut Graph, plan: &RepairPlan) -> RepairReport {
     let mut report = RepairReport::default();
 
+    // 0. Case-mismatched endpoints → rewrite to the real id. Runs first so the
+    //    later steps see corrected endpoints. A rewrite that lands on an edge
+    //    that already exists is dropped instead of creating a duplicate.
+    if !plan.case_mismatch_edges.is_empty() {
+        let node_ids: HashSet<String> = graph.nodes.iter().map(|n| n.id.clone()).collect();
+        let ids: HashSet<&str> = node_ids.iter().map(String::as_str).collect();
+        let folded = case_fold_index(graph);
+        let mut existing: HashSet<(String, String, String)> = graph
+            .edges
+            .iter()
+            .filter(|e| ids.contains(e.from.as_str()) && ids.contains(e.to.as_str()))
+            .map(|e| (e.from.clone(), e.to.clone(), e.relation.clone()))
+            .collect();
+        let mut keep = Vec::with_capacity(graph.edges.len());
+        for mut edge in std::mem::take(&mut graph.edges) {
+            if let EdgeRefs::CaseFixable { from, to } = classify_edge(&edge, &ids, &folded) {
+                report.case_mismatch_rewritten += 1;
+                edge.from = from;
+                edge.to = to;
+                let key = (edge.from.clone(), edge.to.clone(), edge.relation.clone());
+                if !existing.insert(key) {
+                    report.case_mismatch_merged += 1;
+                    continue;
+                }
+            }
+            keep.push(edge);
+        }
+        graph.edges = keep;
+    }
+
     // 1. Duplicate nodes — keep first, drop the rest.
     if !plan.duplicate_node_ids.is_empty() {
         let mut seen: HashSet<String> = HashSet::new();
@@ -382,10 +548,16 @@ pub fn apply_repair(graph: &mut Graph, plan: &RepairPlan) -> RepairReport {
     // 4. Orphan edges (referencing missing nodes).
     if !plan.orphan_edges.is_empty() {
         let node_ids: HashSet<String> = graph.nodes.iter().map(|n| n.id.clone()).collect();
+        let ids: HashSet<&str> = node_ids.iter().map(String::as_str).collect();
+        let folded = case_fold_index(graph);
         let before = graph.edges.len();
-        graph
+        let keep: Vec<bool> = graph
             .edges
-            .retain(|e| node_ids.contains(&e.from) && node_ids.contains(&e.to));
+            .iter()
+            .map(|e| !matches!(classify_edge(e, &ids, &folded), EdgeRefs::Missing))
+            .collect();
+        let mut it = keep.into_iter();
+        graph.edges.retain(|_| it.next().unwrap_or(true));
         report.orphan_edges_removed = before - graph.edges.len();
     }
 

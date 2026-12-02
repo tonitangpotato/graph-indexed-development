@@ -28,6 +28,7 @@ pub mod artifact;
 pub mod backfill_doc_path;
 pub mod config;
 pub mod validate;
+pub mod loop_engine;
 
 // Ritual module (requires "ritual" feature)
 #[cfg(feature = "ritual")]
@@ -56,12 +57,14 @@ pub use code_graph::{
     ImpactReport, CausalChain, ChainNode,
     UnifiedGraphResult, UnifiedNode, UnifiedEdge,
     ExtractMetadata, FileState, FileDelta, ExtractReport,
+    CallGraphProvenance, CallResolution,
     compute_file_delta,
 };
 #[allow(deprecated)]
 pub use unified::{build_unified_graph, merge_relevant_code, link_tasks_to_code, UnifiedStats};
 pub use working_mem::{
-    GidContext, NodeInfo, ErrorType, RiskLevel, ImpactAnalysis,
+    GidContext, NodeInfo, ErrorType, RiskLevel, ImpactAnalysis, Coverage, apply_coverage,
+    ResolvedFiles, resolve_changed_files,
     query_gid_context, find_low_risk_alternatives, classify_error,
     extract_key_traceback, analyze_impact, analyze_impact_filtered, analyze_impact_with_filters, format_impact_for_llm,
     // Agent working memory types

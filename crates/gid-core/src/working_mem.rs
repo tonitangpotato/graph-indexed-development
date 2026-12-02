@@ -4,7 +4,7 @@
 //! Used by agents to understand the blast radius of their changes.
 
 use crate::graph::{Graph, Node, Edge};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 // ═══ Data Structures ═══
 
@@ -182,6 +182,92 @@ fn collect_impacted_nodes_with_filters<'a>(
 
 /// Query GID context for changed files.
 /// Returns structural data about the nodes in those files.
+/// Changed files as the graph names them, and how many code nodes they hold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedFiles {
+    /// Paths exactly as the graph's `file_path`s (relative to the extract dir).
+    pub resolved: Vec<String>,
+    /// Code nodes across those files. 0 affected with >0 here means "nothing
+    /// depends on it"; it can never mean "the path matched nothing".
+    pub matched_nodes: usize,
+}
+
+/// Map changed-file paths, however they are written, to the graph's paths.
+///
+/// Graph `file_path`s are relative to `extract_dir`. A path may be given
+/// relative to it, relative to `cwd`, or absolute; `./` and `..` are allowed.
+/// A path that names no file in the graph is an error naming it — the analysis
+/// functions compare exactly, and an unmatched path used to come back as
+/// "0 affected, Risk: low" (ISS-093).
+pub fn resolve_changed_files(
+    files: &[String],
+    graph: &Graph,
+    extract_dir: &std::path::Path,
+    cwd: &std::path::Path,
+) -> Result<ResolvedFiles, String> {
+    use std::path::{Component, Path, PathBuf};
+    fn lexical(p: &Path) -> PathBuf {
+        let mut out = PathBuf::new();
+        for c in p.components() {
+            match c {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    out.pop();
+                }
+                c => out.push(c),
+            }
+        }
+        out
+    }
+    let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| lexical(p));
+    let ex = canon(extract_dir);
+    let mut per_file: HashMap<&str, usize> = HashMap::new();
+    for n in graph.code_nodes() {
+        if let Some(fp) = n.file_path.as_deref() {
+            *per_file.entry(fp).or_default() += 1;
+        }
+    }
+    let mut resolved = Vec::new();
+    let mut matched_nodes = 0;
+    let mut missing = Vec::new();
+    for f in files {
+        let given = Path::new(f);
+        // candidates, most specific first: as written relative to the extract
+        // dir, then the absolute path (given, or from cwd) made relative to it
+        let mut cands: Vec<String> = Vec::new();
+        if given.is_relative() {
+            cands.push(lexical(given).to_string_lossy().into_owned());
+        }
+        let abs = if given.is_absolute() { canon(given) } else { canon(&cwd.join(given)) };
+        if let Ok(rel) = abs.strip_prefix(&ex) {
+            cands.push(rel.to_string_lossy().into_owned());
+        }
+        match cands.iter().find(|c| per_file.contains_key(c.as_str())) {
+            Some(c) => {
+                matched_nodes += per_file[c.as_str()];
+                if !resolved.contains(c) {
+                    resolved.push(c.clone());
+                }
+            }
+            None => missing.push(f.as_str()),
+        }
+    }
+    if !missing.is_empty() {
+        let sample: Vec<&str> = {
+            let mut v: Vec<&str> = per_file.keys().copied().collect();
+            v.sort();
+            v.into_iter().take(3).collect()
+        };
+        return Err(format!(
+            "{} matched no node in the code graph. Graph paths are relative to {} (e.g. {}). Pass a path relative to that, relative to the current directory, or absolute.",
+            missing.iter().map(|m| format!("`{m}`")).collect::<Vec<_>>().join(", "),
+            ex.display(),
+            sample.join(", "),
+        ));
+    }
+    Ok(ResolvedFiles { resolved, matched_nodes })
+}
+
 pub fn query_gid_context(files_changed: &[String], graph: &Graph) -> GidContext {
     let code_nodes = graph.code_nodes();
     let code_edges = graph.code_edges();
@@ -363,6 +449,21 @@ pub struct ImpactAnalysis {
     /// query threshold. Reported in the summary so callers know noise
     /// (tree-sitter fallback edges) was filtered out — see ISS-035.
     pub hidden_low_confidence: usize,
+    /// How complete the call graph behind this analysis is. `Exact` unless
+    /// [`apply_coverage`] was given a graph some of whose languages were not
+    /// LSP-refined (ISS-095).
+    pub coverage: Coverage,
+}
+
+/// How complete the call graph an analysis ran on is.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Coverage {
+    /// Every language's call edges were refined by a language server.
+    #[default]
+    Exact,
+    /// Some languages' call edges are tree-sitter only: method calls on
+    /// locals and parameters are mostly missing, so callers are undercounted.
+    Partial { unrefined: Vec<(String, String)> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -371,6 +472,9 @@ pub enum RiskLevel {
     Medium,   // 5-20 callers
     High,     // 20-50 callers
     Critical, // > 50 callers
+    /// The count says Low or Medium, but on a call graph that misses callers
+    /// (ISS-095): the real risk can be anything at or above what was counted.
+    Unknown,
 }
 
 impl std::fmt::Display for RiskLevel {
@@ -380,8 +484,106 @@ impl std::fmt::Display for RiskLevel {
             RiskLevel::Medium => write!(f, "medium"),
             RiskLevel::High => write!(f, "high"),
             RiskLevel::Critical => write!(f, "critical"),
+            RiskLevel::Unknown => write!(f, "unknown"),
         }
     }
+}
+
+/// Qualify `analysis` by how complete the call graph was.
+///
+/// On a graph with unrefined languages a counted Low or Medium is not a
+/// finding — the callers that would raise it are the ones missing — so it
+/// becomes [`RiskLevel::Unknown`]. High and Critical stand: missing callers
+/// only raise risk. The summary leads with what is missing. On an exact
+/// graph nothing changes.
+pub fn apply_coverage(mut analysis: ImpactAnalysis, provenance: &crate::code_graph::CallGraphProvenance) -> ImpactAnalysis {
+    if provenance.is_exact() {
+        analysis.coverage = Coverage::Exact;
+        return analysis;
+    }
+    let mut unrefined: Vec<(String, String)> = provenance
+        .unrefined()
+        .into_iter()
+        .map(|(l, r)| (l.to_string(), r.to_string()))
+        .collect();
+    if unrefined.is_empty() {
+        unrefined.push(("(all)".to_string(), "no record of how call edges were resolved".to_string()));
+    }
+    if matches!(analysis.risk_level, RiskLevel::Low | RiskLevel::Medium) {
+        analysis.risk_level = RiskLevel::Unknown;
+    }
+    let langs: Vec<String> = unrefined.iter().map(|(l, r)| format!("{l} ({r})")).collect();
+    analysis.summary = format!(
+        "⚠️ INCOMPLETE CALL GRAPH — not LSP-refined for: {}. Method calls on locals and parameters are mostly missing (on gid-rs: 4 of 5 real callers of a module). Counts below are a lower bound; Risk: {}.\n{}",
+        langs.join("; "),
+        analysis.risk_level,
+        analysis.summary,
+    );
+    analysis.coverage = Coverage::Partial { unrefined };
+    analysis
+}
+
+/// A changed function can be called from a site the graph could not resolve
+/// only if it escapes as a value (stored, passed, assigned). When it does, and
+/// unresolved call sites exist, the caller count is a lower bound: Low/Medium
+/// become Unknown and the summary names where it escapes and the sites
+/// (ISS-101). A function only ever called by name cannot be such a target.
+fn apply_unresolved_calls(mut analysis: ImpactAnalysis, files_changed: &[String], graph: &Graph) -> ImpactAnalysis {
+    use crate::code_graph::types::{UnresolvedCall, ValueRef};
+    let meta = |n: &Node, key: &str| n.metadata.get(key).cloned();
+    let mut sites: Vec<String> = Vec::new();
+    let mut escapes: HashMap<String, Vec<String>> = HashMap::new(); // name -> "file:line"
+    for n in graph.code_nodes() {
+        let fp = n.file_path.as_deref().unwrap_or("");
+        if let Some(v) = meta(n, crate::unify::UNRESOLVED_CALLS_KEY) {
+            let us: Vec<UnresolvedCall> = serde_json::from_value(v).unwrap_or_default();
+            sites.extend(us.iter().map(|u| format!("{fp}:{} `{}`", u.line, u.expr)));
+        }
+        if let Some(v) = meta(n, crate::unify::VALUE_REFS_KEY) {
+            let rs: Vec<ValueRef> = serde_json::from_value(v).unwrap_or_default();
+            for r in rs {
+                escapes.entry(r.name).or_default().push(format!("{fp}:{}", r.line));
+            }
+        }
+    }
+    if sites.is_empty() {
+        return analysis;
+    }
+    let mut escaping: Vec<String> = Vec::new();
+    for n in graph.code_nodes() {
+        let fp = n.file_path.as_deref().unwrap_or("");
+        if !files_changed.iter().any(|f| f == fp) {
+            continue;
+        }
+        let kind = n.node_kind.as_deref().unwrap_or("");
+        if kind != "Function" && kind != "Class" {
+            continue;
+        }
+        // the bare name: last segment after ':' and '.'
+        let name = n.id.rsplit(':').next().unwrap_or("").rsplit('.').next().unwrap_or("");
+        if let Some(at) = escapes.get(name) {
+            escaping.push(format!("`{name}` (used as a value at {})", at.iter().take(3).cloned().collect::<Vec<_>>().join(", ")));
+        }
+    }
+    if escaping.is_empty() {
+        return analysis;
+    }
+    if matches!(analysis.risk_level, RiskLevel::Low | RiskLevel::Medium) {
+        analysis.risk_level = RiskLevel::Unknown;
+    }
+    sites.sort();
+    let shown: Vec<String> = sites.iter().take(5).cloned().collect();
+    let more = if sites.len() > 5 { format!(" (+{} more)", sites.len() - 5) } else { String::new() };
+    analysis.summary = format!(
+        "⚠️ CALLERS MAY BE MISSING — {} escapes as a value, and {} call site(s) could not be resolved: {}{}. Any of them may call it; caller counts below are a lower bound; Risk: {}.\n{}",
+        escaping.join("; "),
+        sites.len(),
+        shown.join(", "),
+        more,
+        analysis.risk_level,
+        analysis.summary,
+    );
+    analysis
 }
 
 /// Analyze impact of changing files.
@@ -444,13 +646,18 @@ pub fn analyze_impact(files_changed: &[String], graph: &Graph) -> ImpactAnalysis
         gid_ctx.total_blast_radius,
     );
 
-    ImpactAnalysis {
-        affected_source,
-        affected_tests,
-        risk_level,
-        summary,
-        hidden_low_confidence: 0,
-    }
+    apply_unresolved_calls(
+        ImpactAnalysis {
+            affected_source,
+            affected_tests,
+            risk_level,
+            summary,
+            hidden_low_confidence: 0,
+            coverage: Coverage::Exact,
+        },
+        files_changed,
+        graph,
+    )
 }
 
 /// Analyze impact of changing files, with optional edge relation filter.
@@ -563,13 +770,18 @@ pub fn analyze_impact_with_filters(
         ));
     }
 
-    ImpactAnalysis {
-        affected_source,
-        affected_tests,
-        risk_level,
-        summary,
-        hidden_low_confidence,
-    }
+    apply_unresolved_calls(
+        ImpactAnalysis {
+            affected_source,
+            affected_tests,
+            risk_level,
+            summary,
+            hidden_low_confidence,
+            coverage: Coverage::Exact,
+        },
+        files_changed,
+        graph,
+    )
 }
 
 /// Format impact analysis for LLM consumption.
@@ -603,8 +815,13 @@ pub fn format_impact_for_llm(analysis: &ImpactAnalysis) -> String {
         result.push('\n');
     }
 
-    if analysis.risk_level == RiskLevel::High || analysis.risk_level == RiskLevel::Critical {
-        result.push_str("⚠️ **High-risk change!** Consider:\n");
+    if matches!(analysis.risk_level, RiskLevel::High | RiskLevel::Critical | RiskLevel::Unknown) {
+        result.push_str(if analysis.risk_level == RiskLevel::Unknown {
+            "⚠️ **Risk unknown** — the call graph misses callers. Before relying on this:\n\
+             - Re-extract with a language server (`gid extract .`; install the one named above)\n"
+        } else {
+            "⚠️ **High-risk change!** Consider:\n"
+        });
         result.push_str("- Breaking the change into smaller pieces\n");
         result.push_str("- Adding backward compatibility\n");
         result.push_str("- Running full test suite before committing\n\n");

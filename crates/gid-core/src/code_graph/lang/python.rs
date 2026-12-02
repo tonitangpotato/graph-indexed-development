@@ -37,6 +37,12 @@ pub(crate) struct PyCallCtx<'a> {
     pub file_imported_names: &'a HashMap<String, HashSet<String>>,
     pub class_init_map: &'a HashMap<String, Vec<(String, String)>>,
     pub node_pkg_map: &'a HashMap<String, String>,
+    /// Every project class name, with or without its own `__init__`
+    /// (`class_init_map` only holds the ones that define it).
+    pub class_names: &'a HashSet<String>,
+    /// Dotted module names of the project's own files (`pkg.sub.mod`), to
+    /// tell a project import from an external one (ISS-101).
+    pub project_modules: &'a HashSet<String>,
 }
 
 /// Module-level cache for the import-statement regex.
@@ -370,6 +376,8 @@ pub(crate) fn extract_class_node(
         body_hash: compute_python_body_hash(node, source),
         end_line: Some(node.end_position().row + 1),
         complexity: None,
+        unresolved_calls: Vec::new(),
+        value_refs: Vec::new(),
     });
 
     edges.push(CodeEdge {
@@ -502,6 +510,8 @@ pub(crate) fn extract_method_node(
         body_hash: compute_python_body_hash(node, source),
         end_line: Some(node.end_position().row + 1),
         complexity: None,
+        unresolved_calls: Vec::new(),
+        value_refs: Vec::new(),
     });
 
     edges.push(CodeEdge {
@@ -572,6 +582,8 @@ pub(crate) fn extract_function_node(
         body_hash: compute_python_body_hash(node, source),
         end_line: Some(node.end_position().row + 1),
         complexity: None,
+        unresolved_calls: Vec::new(),
+        value_refs: Vec::new(),
     });
 
     edges.push(CodeEdge {
@@ -588,13 +600,100 @@ pub(crate) fn extract_function_node(
 }
 
 /// Extract call edges from tree-sitter AST
+/// What a file's call pass could not turn into edges (ISS-101), keyed by the
+/// id of the enclosing node (function, method, or `file:` for module scope).
+#[derive(Debug, Default)]
+pub(crate) struct PyVisibility {
+    pub unresolved: HashMap<String, Vec<crate::code_graph::types::UnresolvedCall>>,
+    pub value_refs: HashMap<String, Vec<crate::code_graph::types::ValueRef>>,
+}
+
+/// Is `name` something the extractor would resolve or deliberately skip,
+/// rather than an unknown project-local name? Imported names (bound by an
+/// import in this file) and builtins are not unresolved.
+fn is_known_non_project(name: &str, ctx: &PyCallCtx<'_>) -> bool {
+    is_python_builtin(name)
+        || ctx
+            .file_imported_names
+            .get(ctx.rel_path)
+            .map(|n| n.contains(name))
+            .unwrap_or(false)
+}
+
+/// The leftmost identifier of a callee expression: `f(x)` → `f`,
+/// `(a | b)` → `a`, `m.f(x)` → `m`.
+fn leftmost_name<'a>(n: tree_sitter::Node, source: &'a [u8]) -> Option<&'a str> {
+    match n.kind() {
+        "identifier" => n.utf8_text(source).ok(),
+        "call" => n.child_by_field_name("function").and_then(|f| leftmost_name(f, source)),
+        "attribute" => n.child_by_field_name("object").and_then(|o| leftmost_name(o, source)),
+        "subscript" => n.child_by_field_name("value").and_then(|v| leftmost_name(v, source)),
+        "parenthesized_expression" | "binary_operator" => n.named_child(0).and_then(|c| leftmost_name(c, source)),
+        _ => None,
+    }
+}
+
+/// Callee expression text for an unresolved call, truncated.
+fn callee_text(node: tree_sitter::Node, source: &[u8]) -> String {
+    let t = node.utf8_text(source).unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ");
+    t.chars().take(80).collect()
+}
+
+/// Is this identifier a project name escaping as a VALUE, i.e. something
+/// that can later be called through a reference the graph cannot follow?
+///
+/// An allowlist of positions where a name is stored, passed, returned, or
+/// assigned. Everything else (a base class, an `except` clause, the
+/// qualifier of `Base.method(...)`, an annotation, `isinstance`'s argument,
+/// a definition's name, an import) names the symbol without handing it on.
+/// A denylist defaulting to "escapes" made every unlisted syntax an escape:
+/// 26 of 26 on scraparr were bases and qualifiers (ISS-101).
+fn is_value_use(node: tree_sitter::Node, source: &[u8]) -> bool {
+    let Some(parent) = node.parent() else { return false };
+    let is = |field: &str| parent.child_by_field_name(field).map(|f| f.id()) == Some(node.id());
+    match parent.kind() {
+        // `x = f` / `x: T = f` (right side only)
+        "assignment" => is("right"),
+        // `return f`, `yield f`, `lambda: f`
+        "return_statement" | "yield" => true,
+        "lambda" => is("body"),
+        // `{k: f}`, `[f]`, `(f,)`, `{f}`
+        "pair" => is("value"),
+        "list" | "tuple" | "set" => true,
+        // `g(f)`, `g(cb=f)`, except `isinstance(o, T)` / `issubclass(...)` / `type(...)`
+        "argument_list" => {
+            // `class Sub(Base):` puts the bases in an argument_list too
+            if parent.parent().map(|g| g.kind()) == Some("class_definition") {
+                return false;
+            }
+            let callee = parent
+                .parent()
+                .and_then(|call| call.child_by_field_name("function"))
+                .and_then(|f| f.utf8_text(source).ok())
+                .unwrap_or("");
+            !matches!(callee, "isinstance" | "issubclass" | "type" | "super" | "print" | "repr" | "str" | "len")
+        }
+        "keyword_argument" => is("value"),
+        // `x if c else f`
+        "conditional_expression" => true,
+        _ => false,
+    }
+}
+
 pub(crate) fn extract_calls_from_tree(
     root: tree_sitter::Node,
     ctx: &PyCallCtx<'_>,
     edges: &mut Vec<CodeEdge>,
-) {
+) -> PyVisibility {
     let source = ctx.source;
     let rel_path = ctx.rel_path;
+    let mut vis = PyVisibility::default();
+    // Module scope is the file node: top-level statements run when the
+    // module is loaded, so their calls are the module's calls (ISS-101).
+    let module_id = format!("file:{}", rel_path);
+    // What each bare name is bound to, per scope (ISS-101): a parameter,
+    // an import, an alias of something external, a local, a nested def.
+    let bindings = super::python_bindings::Bindings::build(root, source, is_python_builtin);
 
     // Build scope map
     let mut scope_map: Vec<(usize, usize, String, Option<String>)> = Vec::new();
@@ -611,6 +710,41 @@ pub(crate) fn extract_calls_from_tree(
             continue;
         }
 
+        if node.kind() == "identifier" && is_value_use(node, source) {
+            use super::python_bindings::Binding;
+            let name = node.utf8_text(source).unwrap_or("");
+            let line = node.start_position().row + 1;
+            let names_project_symbol = ctx.func_name_map.contains_key(name)
+                || ctx.class_init_map.contains_key(name)
+                || ctx.class_names.contains(name);
+            // The name refers to a project definition only if nothing in scope
+            // rebinds it to something else: not a parameter or local named
+            // like a project function (`source`, `options`), and not an import
+            // from outside the project that happens to share a project name.
+            let refers_to_project = match bindings.lookup(name, line) {
+                None | Some(Binding::Definition) => true,
+                Some(Binding::Import { module }) => ctx.project_modules.iter().any(|m| {
+                    let m = m.as_str();
+                    let module = module.trim_start_matches('.');
+                    module.is_empty() || m == module || m.ends_with(&format!(".{module}")) || module.starts_with(&format!("{m}."))
+                }),
+                Some(Binding::Parameter) | Some(Binding::Assigned) | Some(Binding::ExternalAlias) => false,
+            };
+            if !name.is_empty() && names_project_symbol && refers_to_project {
+                let owner = scope_map
+                    .iter()
+                    .filter(|(start, end, _, _)| line >= *start && line <= *end)
+                    .max_by_key(|(start, _, _, _)| *start)
+                    .map(|(_, _, id, _)| id.clone())
+                    .unwrap_or_else(|| module_id.clone());
+                vis.value_refs.entry(owner).or_default().push(crate::code_graph::types::ValueRef {
+                    line,
+                    col: node.start_position().column,
+                    name: name.to_string(),
+                });
+            }
+        }
+
         if node.kind() == "call" {
             let call_line = node.start_position().row + 1;
             let error_path = is_in_error_path(&node, source);
@@ -618,9 +752,12 @@ pub(crate) fn extract_calls_from_tree(
             let scope = scope_map
                 .iter()
                 .filter(|(start, end, _, _)| call_line >= *start && call_line <= *end)
-                .max_by_key(|(start, _, _, _)| *start);
+                .max_by_key(|(start, _, _, _)| *start)
+                .map(|(s, e, id, cls)| (*s, *e, id.clone(), cls.clone()))
+                .or_else(|| Some((0, 0, module_id.clone(), None)));
 
             if let Some((_start, _end, caller_id, caller_class)) = scope {
+                let caller_id = caller_id.as_str();
                 if let Some(function_node) = node.child_by_field_name("function") {
                     let edges_before = edges.len();
                     let callee_pos_node; // Track the callee name node for position
@@ -670,6 +807,75 @@ pub(crate) fn extract_calls_from_tree(
                             callee_pos_node = Some(function_node);
                         }
                     }
+                    // Record what could not be turned into an edge (ISS-101).
+                    if edges.len() == edges_before {
+                        let unresolved = match function_node.kind() {
+                            "identifier" => {
+                                use super::python_bindings::Binding;
+                                let name = function_node.utf8_text(source).unwrap_or("");
+                                let line = function_node.start_position().row + 1;
+                                let unbound_unknown = !is_known_non_project(name, ctx)
+                                    && !ctx.class_init_map.contains_key(name)
+                                    && !ctx.func_name_map.contains_key(name)
+                                    && !ctx.class_names.contains(name);
+                                !name.is_empty()
+                                    && match bindings.lookup(name, line) {
+                                        // the value comes from outside: its target is unknowable here
+                                        Some(Binding::Parameter) | Some(Binding::Assigned) => true,
+                                        // an import, an alias of an import or builtin, a nested def
+                                        Some(Binding::Import { .. })
+                                        | Some(Binding::ExternalAlias)
+                                        | Some(Binding::Definition) => false,
+                                        // not bound in this file
+                                        None => unbound_unknown,
+                                    }
+                            }
+                            // `obj.m()`: the target is decided by obj's type,
+                            // which the AST does not have. Recording on a name
+                            // match would be a guess; LSP refinement and value
+                            // flow own this case. Not recorded.
+                            "attribute" => false,
+                            // `f(...)(...)`: the target is whatever `f` returns.
+                            // Only a project `f` can return a project callable we
+                            // failed to follow; `super()` resolves through the
+                            // bases, and the result of an external or builtin
+                            // call (`Keyword("X")(...)`) is external.
+                            // `(a | b)(...)` is decided by its leftmost name.
+                            "call" | "parenthesized_expression" | "binary_operator" => {
+                                let root = leftmost_name(function_node, source);
+                                match root {
+                                    Some("super") | Some("type") | Some("object") => false,
+                                    Some(r) => {
+                                        use super::python_bindings::Binding;
+                                        let line = function_node.start_position().row + 1;
+                                        match bindings.lookup(r, line) {
+                                            Some(Binding::Import { module }) => ctx.project_modules.iter().any(|m| {
+                                                let module = module.trim_start_matches('.');
+                                                module.is_empty() || m == module || m.ends_with(&format!(".{module}"))
+                                            }),
+                                            Some(Binding::ExternalAlias) => false,
+                                            None => !is_known_non_project(r, ctx),
+                                            _ => true,
+                                        }
+                                    }
+                                    None => true,
+                                }
+                            }
+                            // subscript, lambda, ...
+                            _ => true,
+                        };
+                        if unresolved {
+                            let p = function_node.start_position();
+                            vis.unresolved.entry(caller_id.to_string()).or_default().push(
+                                crate::code_graph::types::UnresolvedCall {
+                                    line: p.row + 1,
+                                    col: p.column,
+                                    expr: callee_text(function_node, source),
+                                },
+                            );
+                        }
+                    }
+
                     // Patch call site position on newly added edges
                     let pos_node = callee_pos_node.unwrap_or(function_node);
                     let call_pos = pos_node.start_position();
@@ -695,6 +901,7 @@ pub(crate) fn extract_calls_from_tree(
             }
         }
     }
+    vis
 }
 
 pub(crate) fn build_scope_map(
@@ -980,6 +1187,22 @@ pub(crate) fn resolve_and_add_call_edge(
                     });
                 }
             }
+        } else if ctx.class_names.contains(callee_name) {
+            // A project class with no `__init__` of its own (it inherits one,
+            // often from a library base): constructing it still calls it.
+            // The edge goes to the class itself (ISS-101). `class_ref:` is
+            // resolved by name, same-file first, like any class reference.
+            edges.push(CodeEdge {
+                from: caller_id.to_string(),
+                to: format!("class_ref:{}", callee_name),
+                relation: EdgeRelation::Calls,
+                weight: 0.5,
+                call_count: 1,
+                in_error_path: false,
+                confidence: 0.7,
+                call_site_line: None,
+                call_site_column: None,
+            });
         }
     }
 }
@@ -1291,6 +1514,8 @@ mod tests {
             file_imported_names: &file_imported_names,
             class_init_map: &class_init_map,
             node_pkg_map: &node_pkg_map,
+            class_names: &HashSet::new(),
+            project_modules: &HashSet::new(),
         };
 
         resolve_and_add_call_edge(

@@ -128,14 +128,13 @@ pub async fn run(
     let auto_extracted: Option<Graph>;
     let effective_graph = if graph.code_nodes().is_empty() {
         if let Some(source_dir) = &config.source_dir {
-            use crate::code_graph::CodeGraph;
             use crate::unify::codegraph_to_graph_nodes;
 
             tracing::info!(
                 source_dir = ?source_dir,
                 "No code nodes found, auto-extracting"
             );
-            let code_graph = CodeGraph::extract_from_dir(source_dir);
+            let code_graph = crate::unify::extract_code_graph(source_dir);
             let (code_nodes, code_edges) = codegraph_to_graph_nodes(&code_graph, source_dir);
 
             let mut wg = graph.clone();
@@ -175,12 +174,31 @@ pub async fn run(
             // Build network early to compute density-aware config
             let (net, _) = clustering::build_network(effective_graph, &config.clustering);
             let mut auto = clustering::auto_config_with_network(file_count, &net);
-            // Preserve user-specified overrides that auto_config doesn't know about
+            // Preserve user-specified overrides that auto_config doesn't know about.
+            // auto_config_with_network only sets min_community_size, hierarchical,
+            // and teleportation_rate — every other field the user tuned on the CLI
+            // would otherwise be silently reset to ClusterConfig::default(). (ISS-068)
+            let defaults = ClusterConfig::default();
             if config.clustering.max_cluster_size.is_some() {
                 auto.max_cluster_size = config.clustering.max_cluster_size;
             }
             if config.clustering.hierarchical {
                 auto.hierarchical = true;
+            }
+            // Hub-exclusion / teleportation overrides: carry through whenever the
+            // user changed them from the default. hub_percentile is the ISS-068
+            // distribution-aware lever and must survive auto-tune.
+            if config.clustering.hub_percentile.is_some() {
+                auto.hub_percentile = config.clustering.hub_percentile;
+            }
+            if config.clustering.hub_exclusion_threshold != defaults.hub_exclusion_threshold {
+                auto.hub_exclusion_threshold = config.clustering.hub_exclusion_threshold;
+            }
+            if config.clustering.hub_min_degree != defaults.hub_min_degree {
+                auto.hub_min_degree = config.clustering.hub_min_degree;
+            }
+            if config.clustering.teleportation_rate != defaults.teleportation_rate {
+                auto.teleportation_rate = config.clustering.teleportation_rate;
             }
             auto
         } else {
@@ -247,10 +265,19 @@ mod tests {
         use std::path::PathBuf;
 
         // An empty graph (no code nodes) + a real source_dir should trigger auto-extract.
-        // Use the crate's own src directory as a source — it has .rs files.
+        // A small fixture, not this crate's own src: extract refines with LSP,
+        // and indexing 69k lines is minutes of rust-analyzer for a test about
+        // the trigger.
+        let tmp = tempfile::tempdir().unwrap();
+        let src: PathBuf = tmp.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(tmp.path().join("Cargo.toml"), "[package]\nname = \"fx\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+        std::fs::write(src.join("lib.rs"), "pub mod a;\npub mod b;\npub fn top() { a::f(); b::g(); }\n").unwrap();
+        std::fs::write(src.join("a.rs"), "pub fn f() { crate::b::g(); }\n").unwrap();
+        std::fs::write(src.join("b.rs"), "pub fn g() {}\n").unwrap();
         let graph = crate::graph::Graph::new();
         let config = InferConfig {
-            source_dir: Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src")),
+            source_dir: Some(src.clone()),
             level: InferLevel::Component,
             labeling: None,
             ..InferConfig::default()

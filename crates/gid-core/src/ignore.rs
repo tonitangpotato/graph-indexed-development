@@ -1,6 +1,18 @@
 //! Ignore list support for GID.
 //!
-//! Similar to .gitignore, allows specifying patterns to skip during extraction.
+//! Patterns follow git's rules (ISS-092), because users write `.gidignore` the
+//! way they write `.gitignore`, and the same `.gitignore` is read by both tools:
+//!
+//! - A file whose ancestor directory is ignored is ignored. `!` cannot
+//!   re-include it ("It is not possible to re-include a file if a parent
+//!   directory of that file is excluded").
+//! - A pattern containing a `/` (leading or inner) is relative to the directory
+//!   of the file it came from; one without a `/` matches a name at any depth.
+//! - `.gitignore` files in subdirectories apply to their own subtree, and a
+//!   deeper file overrides a shallower one.
+//!
+//! `should_ignore` takes a path relative to the project root. Extract's walk
+//! and `gid ignore` both call it, so they agree on every path (ISS-091 I1).
 
 use std::path::Path;
 use std::fs;
@@ -64,6 +76,12 @@ pub struct IgnorePattern {
     pub dir_only: bool,
     /// Compiled regex for matching
     regex: Regex,
+    /// The pattern contains a `/`, so it matches the whole path relative to
+    /// `base`, never a bare file name.
+    has_slash: bool,
+    /// Directory (relative to the project root) of the ignore file this came
+    /// from; empty for the root. The pattern applies only below it.
+    base: String,
 }
 
 impl IgnorePattern {
@@ -94,6 +112,8 @@ impl IgnorePattern {
             negated,
             dir_only,
             regex,
+            has_slash: pattern.contains('/'),
+            base: String::new(),
         })
     }
     
@@ -104,12 +124,25 @@ impl IgnorePattern {
             return false;
         }
         
-        // Try matching against the full path and just the filename
+        let path = if self.base.is_empty() {
+            path
+        } else {
+            match path
+                .strip_prefix(self.base.as_str())
+                .and_then(|rest| rest.strip_prefix('/'))
+            {
+                Some(rest) => rest,
+                None => return false,
+            }
+        };
+
+        if self.has_slash {
+            return self.regex.is_match(path);
+        }
         let filename = Path::new(path)
             .file_name()
             .map(|s| s.to_string_lossy())
             .unwrap_or_default();
-        
         self.regex.is_match(path) || self.regex.is_match(&filename)
     }
 }
@@ -152,20 +185,40 @@ impl IgnoreList {
         Ok(())
     }
     
-    /// Check if a path should be ignored.
+    /// Check if a path (relative to the project root) should be ignored.
+    ///
+    /// Every ancestor directory is checked first: once one is ignored, nothing
+    /// below it can be re-included — git's rule, and what a walk that prunes
+    /// ignored directories (extract) does.
     pub fn should_ignore(&self, path: &str, is_dir: bool) -> bool {
+        let parts: Vec<&str> = path
+            .split('/')
+            .filter(|p| !p.is_empty() && *p != ".")
+            .collect();
+        for end in 1..parts.len() {
+            if self.matches_last(&parts[..end].join("/"), true) {
+                return true;
+            }
+        }
+        self.matches_last(&parts.join("/"), is_dir)
+    }
+
+    /// Last matching pattern wins.
+    fn matches_last(&self, path: &str, is_dir: bool) -> bool {
         let mut ignored = false;
-        
         for pattern in &self.patterns {
             if pattern.matches(path, is_dir) {
                 ignored = !pattern.negated;
             }
         }
-        
         ignored
     }
     
     /// Check if a path should be ignored (convenience method for paths).
+    ///
+    /// The path must be relative to the project root, like `should_ignore`'s.
+    /// Given an absolute path, directory names above the root (a project under
+    /// `~/build/`) count as ancestors and can make everything look ignored.
     pub fn is_ignored(&self, path: &Path) -> bool {
         let path_str = path.to_string_lossy();
         let is_dir = path.is_dir();
@@ -193,8 +246,49 @@ pub fn load_ignore_list(project_dir: &Path) -> IgnoreList {
     if let Ok(content) = fs::read_to_string(&gitignore_path) {
         parse_ignore_file(&content, &mut list);
     }
-    
+
+    // .gitignore files further down apply to their own subtree (ISS-092).
+    load_nested_gitignores(project_dir, "", 0, &mut list);
+
     list
+}
+
+/// Read `.gitignore` in every non-ignored subdirectory, parents before
+/// children, so a deeper file's patterns come later and win. An ignored
+/// directory is not entered, so its `.gitignore` has no effect — as in git.
+fn load_nested_gitignores(root: &Path, rel: &str, depth: usize, list: &mut IgnoreList) {
+    if depth >= 20 {
+        return;
+    }
+    let dir = if rel.is_empty() { root.to_path_buf() } else { root.join(rel) };
+    if !rel.is_empty() {
+        if let Ok(content) = fs::read_to_string(dir.join(".gitignore")) {
+            for line in content.lines() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                if let Ok(mut p) = IgnorePattern::new(line) {
+                    p.base = rel.to_string();
+                    list.patterns.push(p);
+                }
+            }
+        }
+    }
+    let Ok(entries) = fs::read_dir(&dir) else { return };
+    let mut subdirs: Vec<String> = entries
+        .flatten()
+        .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false)) // not symlinks
+        .filter_map(|e| e.file_name().to_str().map(str::to_string))
+        .filter(|name| name != ".git" && name != ".gid")
+        .collect();
+    subdirs.sort();
+    for name in subdirs {
+        let child = if rel.is_empty() { name } else { format!("{rel}/{name}") };
+        if !list.should_ignore(&child, true) {
+            load_nested_gitignores(root, &child, depth + 1, list);
+        }
+    }
 }
 
 /// Parse an ignore file content and add patterns to the list.
@@ -217,10 +311,12 @@ fn gitignore_to_regex(pattern: &str) -> String {
     let mut regex = String::new();
     let mut chars = pattern.chars().peekable();
     
-    // Patterns starting with / are anchored to the root
-    let anchored = pattern.starts_with('/');
-    if anchored {
+    // A pattern with a `/` anywhere is anchored to its base directory (git);
+    // one without matches at any level (prefix added below).
+    if pattern.contains('/') {
         regex.push('^');
+    }
+    if pattern.starts_with('/') {
         chars.next(); // Skip the leading /
     }
     

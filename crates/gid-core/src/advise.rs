@@ -184,12 +184,32 @@ pub fn analyze(graph: &Graph) -> AnalysisResult {
     
     // Missing references
     for missing in &validation.missing_refs {
+        let (message, suggestion) = match missing.case_matches.as_slice() {
+            [] => (
+                format!("Edge references non-existent node '{}'", missing.missing_node),
+                format!("Add node '{}' or remove the edge.", missing.missing_node),
+            ),
+            [actual] => (
+                format!(
+                    "Edge references '{}', which differs only in case from existing node '{}'",
+                    missing.missing_node, actual
+                ),
+                format!("Run `gid repair --case-mismatch` to point the edge at '{}'.", actual),
+            ),
+            many => (
+                format!(
+                    "Edge references '{}', which matches {} nodes ignoring case: {}",
+                    missing.missing_node, many.len(), many.join(", ")
+                ),
+                "Pick the intended node and fix the edge by hand.".to_string(),
+            ),
+        };
         items.push(Advice {
             advice_type: AdviceType::MissingRef,
             severity: Severity::Error,
-            message: format!("Edge references non-existent node '{}'", missing.missing_node),
+            message,
             nodes: vec![missing.edge_from.clone(), missing.edge_to.clone()],
-            suggestion: Some(format!("Add node '{}' or remove the edge.", missing.missing_node)),
+            suggestion: Some(suggestion),
         });
     }
     

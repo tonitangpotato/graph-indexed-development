@@ -1,36 +1,3 @@
-# Rust
-target/
-
-# Node.js / TypeScript
-node_modules/
-dist/
-packages/*/node_modules/
-packages/*/dist/
-*.tsbuildinfo
-
-# IDE
-.vscode/
-.idea/
-
-# OS
-.DS_Store
-
-# Internal docs (not for public repo)
-/docs/
-.gid/code-graph.json
-.gid/extract-meta.json
-.gid/rituals/*.json
-.gid/ritual-state.json
-**/.gid/ritual-state.json
-.gid/execution-log.jsonl
-**/execution-log.jsonl
-.gid/graph.yml.backup
-
-# SQLite WAL/SHM temp files
-.gid/graph.db-shm
-.gid/graph.db-wal
-**/graph.db-shm
-**/graph.db-wal
-
-# Ritual JSON backups
-.gid/rituals/*.bak
+/target
+*.db
+*.db-*

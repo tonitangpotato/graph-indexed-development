@@ -361,6 +361,8 @@ impl CodeGraph {
                                     body_hash: None,
                                     end_line: None,
                                     complexity: None,
+                                    unresolved_calls: Vec::new(),
+                                    value_refs: Vec::new(),
                                 });
                                 break;
                             }
@@ -491,6 +493,8 @@ impl CodeGraph {
                             body_hash: None,
                             end_line: None,
                             complexity: None,
+                            unresolved_calls: Vec::new(),
+                            value_refs: Vec::new(),
                         });
                     }
                 }
@@ -518,6 +522,8 @@ impl CodeGraph {
                             body_hash: None,
                             end_line: None,
                             complexity: None,
+                            unresolved_calls: Vec::new(),
+                            value_refs: Vec::new(),
                         });
                     }
                 }

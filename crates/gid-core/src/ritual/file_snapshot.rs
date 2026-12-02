@@ -174,14 +174,12 @@ pub fn snapshot_dir_with(root: &Path, ignores: &IgnoreList) -> FsSnapshot {
                 }
             }
             let is_dir = e.file_type().is_dir();
-            !ignores.is_ignored(path) || {
-                // is_ignored above takes the absolute path; defensively also
-                // check whether the *relative* path matches.
-                if let Ok(rel) = path.strip_prefix(root) {
-                    !ignores.should_ignore(&rel.to_string_lossy(), is_dir)
-                } else {
-                    true
-                }
+            // Relative to the root, as IgnoreList expects: an absolute path
+            // puts the directories above the root into the ancestor check, and
+            // root-anchored patterns (`/gen/`) never match it (ISS-092).
+            match path.strip_prefix(root) {
+                Ok(rel) => !ignores.should_ignore(&rel.to_string_lossy(), is_dir),
+                Err(_) => true,
             }
         });
 

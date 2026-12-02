@@ -286,6 +286,8 @@ pub(crate) fn extract_rust_node(
                 body_hash: compute_body_hash(node, source),
                 end_line: Some(node.end_position().row + 1),
                 complexity: None,
+                unresolved_calls: Vec::new(),
+                value_refs: Vec::new(),
             });
 
             edges.push(CodeEdge::defined_in(&class_id, file_id));
@@ -350,6 +352,8 @@ pub(crate) fn extract_rust_node(
                 body_hash: compute_body_hash(node, source),
                 end_line: Some(node.end_position().row + 1),
                 complexity: None,
+                unresolved_calls: Vec::new(),
+                value_refs: Vec::new(),
             });
 
             edges.push(CodeEdge::defined_in(&class_id, file_id));
@@ -387,6 +391,8 @@ pub(crate) fn extract_rust_node(
                 body_hash: compute_body_hash(node, source),
                 end_line: Some(node.end_position().row + 1),
                 complexity: None,
+                unresolved_calls: Vec::new(),
+                value_refs: Vec::new(),
             });
 
             edges.push(CodeEdge::defined_in(&trait_id, file_id));
@@ -538,6 +544,8 @@ pub(crate) fn extract_rust_node(
                 body_hash: compute_body_hash(node, source),
                 end_line: Some(node.end_position().row + 1),
                 complexity: None,
+                unresolved_calls: Vec::new(),
+                value_refs: Vec::new(),
             });
 
             edges.push(CodeEdge::defined_in(&func_id, file_id));
@@ -603,6 +611,8 @@ pub(crate) fn extract_rust_node(
                 body_hash: compute_body_hash(node, source),
                 end_line: Some(node.end_position().row + 1),
                 complexity: None,
+                unresolved_calls: Vec::new(),
+                value_refs: Vec::new(),
             });
 
             edges.push(CodeEdge::defined_in(&type_id, file_id));
@@ -639,6 +649,8 @@ pub(crate) fn extract_rust_node(
                 body_hash: None,
                 end_line: Some(node.end_position().row + 1),
                 complexity: None,
+                unresolved_calls: Vec::new(),
+                value_refs: Vec::new(),
                 
             });
 
@@ -675,6 +687,8 @@ pub(crate) fn extract_rust_node(
                 body_hash: compute_body_hash(node, source),
                 end_line: Some(node.end_position().row + 1),
                 complexity: None,
+                unresolved_calls: Vec::new(),
+                value_refs: Vec::new(),
             });
 
             edges.push(CodeEdge::defined_in(&macro_id, file_id));
@@ -733,6 +747,8 @@ pub(crate) fn extract_rust_method(
         body_hash: compute_body_hash(node, source),
         end_line: Some(node.end_position().row + 1),
         complexity: None,
+        unresolved_calls: Vec::new(),
+        value_refs: Vec::new(),
     });
 
     edges.push(CodeEdge {
@@ -1343,6 +1359,9 @@ pub(crate) fn extract_calls_rust(
                             }
                         } else {
                             let callee_name = extract_rust_call_target(func_node, source);
+                            // `Type::method(..)` names its type: resolve against it
+                            // instead of every `method` in the package (ISS-094).
+                            let qualifier = rust_call_qualifier_type(func_node, source);
                             
                             if !callee_name.is_empty() && !is_rust_builtin(&callee_name) {
                                 let edges_before = edges.len();
@@ -1350,12 +1369,15 @@ pub(crate) fn extract_calls_rust(
                                     caller_id,
                                     &callee_name,
                                     false,
-                                    None,
+                                    qualifier.as_deref(),
                                     ctx,
                                     edges,
                                 );
-                                // Patch call site position using the callee identifier node
-                                let call_pos = func_node.start_position();
+                                // The call site is the callee's name, not the start of
+                                // `recv.a.method`: the LSP resolves whatever identifier
+                                // sits at the position, and the receiver resolves to a
+                                // local or parameter in the caller (ISS-094).
+                                let call_pos = rust_call_name_node(func_node).start_position();
                                 for e in &mut edges[edges_before..] {
                                     if e.call_site_line.is_none() {
                                         e.call_site_line = Some(call_pos.row as u32);
@@ -1614,10 +1636,19 @@ pub(crate) fn extract_calls_from_token_tree(
         
         // Pattern 2: free_function(args) inside token_tree
         // tokens: identifier, token_tree(...)
+        // Inside a macro the call is flat tokens, so `Type::new(x)` arrives as
+        // identifier `Type`, `::`, identifier `new`, token_tree. Read the
+        // qualifier back off the tokens so it resolves like the same call
+        // outside a macro (ISS-094) instead of to every `new` in the package.
         if child.kind() == "identifier" && i + 1 < children.len() {
             let next = children[i + 1];
             if next.kind() == "token_tree" {
                 let callee_name = child.utf8_text(source).unwrap_or("");
+                let qualifier = (i >= 2 && children[i - 1].utf8_text(source).ok() == Some("::"))
+                    .then(|| children[i - 2].utf8_text(source).ok())
+                    .flatten()
+                    .filter(|q| q.chars().next().is_some_and(|c| c.is_uppercase()) && *q != "Self")
+                    .map(str::to_string);
                 if !callee_name.is_empty() 
                     && !is_rust_builtin(callee_name)
                     && !is_rust_macro_builtin(callee_name)
@@ -1629,7 +1660,7 @@ pub(crate) fn extract_calls_from_token_tree(
                         caller_id,
                         callee_name,
                         false,
-                        None,
+                        qualifier.as_deref(),
                         ctx,
                         edges,
                     );
@@ -1652,6 +1683,41 @@ pub(crate) fn extract_calls_from_token_tree(
         
         i += 1;
     }
+}
+
+/// The node holding the called name inside a call's `function` child:
+/// `method` in `a.b.method`, `new` in `Type::new` or `Type::new::<T>`.
+/// Its position is what an LSP must be asked about.
+pub(crate) fn rust_call_name_node(node: tree_sitter::Node) -> tree_sitter::Node {
+    match node.kind() {
+        "field_expression" => node.child_by_field_name("field").unwrap_or(node),
+        "scoped_identifier" => node.child_by_field_name("name").unwrap_or(node),
+        "generic_function" => node
+            .child_by_field_name("function")
+            .map(rust_call_name_node)
+            .unwrap_or(node),
+        _ => node,
+    }
+}
+
+/// The type a path-qualified call names: `Validator` in `Validator::new(..)`,
+/// `Graph` in `crate::graph::Graph::new(..)`. `None` for a free function
+/// (`helper()`), a module path (`fs::read(..)`, lower-case segment), or a
+/// method call on a value.
+pub(crate) fn rust_call_qualifier_type(node: tree_sitter::Node, source: &[u8]) -> Option<String> {
+    let node = if node.kind() == "generic_function" {
+        node.child_by_field_name("function")?
+    } else {
+        node
+    };
+    if node.kind() != "scoped_identifier" {
+        return None;
+    }
+    let path = node.child_by_field_name("path")?.utf8_text(source).ok()?;
+    // Last segment, without generic arguments: `Vec::<u8>` -> `Vec`.
+    let last = path.rsplit("::").next()?.split('<').next()?.trim();
+    let is_type = last.chars().next().is_some_and(|c| c.is_uppercase());
+    (is_type && last != "Self").then(|| last.to_string())
 }
 
 /// Extract the target of a Rust call expression
@@ -1823,6 +1889,10 @@ pub(crate) fn resolve_rust_call_edge(
                 .collect();
 
             if !type_matched.is_empty() {
+                // One match is as good as a resolved path. Several (two types
+                // of the same name in different modules) is a guess: leave it
+                // below the 0.95 that LSP refinement skips, so it gets checked.
+                let confidence = if type_matched.len() == 1 { 0.95 } else { 0.8 };
                 for callee_id in type_matched {
                     if callee_id != caller_id {
                         edges.push(CodeEdge {
@@ -1832,7 +1902,7 @@ pub(crate) fn resolve_rust_call_edge(
                             weight: 0.5,
                             call_count: 1,
                             in_error_path: false,
-                            confidence: 0.95,
+                            confidence,
                             call_site_line: None,
                             call_site_column: None,
                         });
@@ -1840,7 +1910,15 @@ pub(crate) fn resolve_rust_call_edge(
                 }
                 return;
             }
-            // Fall through to normal resolution if receiver type didn't match anything
+            // A path-qualified call (`HashMap::new`, `Vec::with_capacity`)
+            // whose type has no such method in the project calls something
+            // outside it. Falling through would attach it to every
+            // same-named method in the package (ISS-094: 93% of those edges
+            // were wrong). An inferred receiver type is only a guess, so a
+            // method call still falls through.
+            if !is_method_call {
+                return;
+            }
         }
 
         // Prioritize: same file > imported > same package > global (limited)

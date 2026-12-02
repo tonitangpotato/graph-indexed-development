@@ -64,6 +64,22 @@ pub struct LspLocation {
     pub character: u32,
 }
 
+/// `(rel_path, line, character) -> definition`, as a language server answers it.
+pub type DefinitionFn = dyn FnMut(&str, u32, u32) -> Option<LspLocation>;
+
+/// A stand-in for a language server's definition lookups, answering from a
+/// closure `(rel_path, line, character) -> location`. References and
+/// implementations return nothing. For testing refinement (ISS-094).
+pub struct ScriptedDefinitions {
+    pub(crate) definitions: Box<DefinitionFn>,
+}
+
+impl ScriptedDefinitions {
+    pub fn new(f: impl FnMut(&str, u32, u32) -> Option<LspLocation> + 'static) -> Self {
+        Self { definitions: Box::new(f) }
+    }
+}
+
 /// A language server that's needed but not installed.
 #[derive(Debug, Clone)]
 pub struct LspMissingServer {
@@ -94,6 +110,18 @@ pub struct LspRefinementStats {
     /// precise target within the window. The edge is left at its tree-sitter
     /// state (not refined, not removed). See ISS-016.
     pub refinement_skipped: usize,
+    /// LSP resolved the call site to the caller itself (it was asked about a
+    /// receiver or argument, not the callee). The tree-sitter edge is kept.
+    /// See ISS-094.
+    pub self_loops_rejected: usize,
+    /// Call edges dropped because refinement made them identical to another
+    /// edge from the same call site (same-named candidates resolved to one
+    /// definition). See ISS-100.
+    pub duplicates_merged: usize,
+    /// Set when a language server resolved none of a meaningful number of
+    /// queries: refinement for that language was skipped and nothing was
+    /// removed. Why, in one line. See ISS-094.
+    pub unavailable: Option<String>,
     /// Language servers that were successfully used
     pub languages_used: Vec<String>,
     /// Language servers needed but not installed
@@ -174,9 +202,9 @@ impl LspServerConfig {
         }
 
         // Rust — rust-analyzer
-        if which_exists("rust-analyzer") {
+        if let Some(cmd) = locate_server("rust-analyzer") {
             configs.push(Self {
-                command: "rust-analyzer".to_string(),
+                command: cmd,
                 args: vec![],
                 language_id: "rust".to_string(),
                 extensions: vec!["rs".to_string()],
@@ -184,16 +212,16 @@ impl LspServerConfig {
         }
 
         // Python — pyright or pylsp
-        if which_exists("pyright-langserver") {
+        if let Some(cmd) = locate_server("pyright-langserver") {
             configs.push(Self {
-                command: "pyright-langserver".to_string(),
+                command: cmd,
                 args: vec!["--stdio".to_string()],
                 language_id: "python".to_string(),
                 extensions: vec!["py".to_string()],
             });
-        } else if which_exists("pylsp") {
+        } else if let Some(cmd) = locate_server("pylsp") {
             configs.push(Self {
-                command: "pylsp".to_string(),
+                command: cmd,
                 args: vec![],
                 language_id: "python".to_string(),
                 extensions: vec!["py".to_string()],
@@ -249,14 +277,65 @@ impl LspServerConfig {
     }
 }
 
-fn which_exists(cmd: &str) -> bool {
-    Command::new("which")
-        .arg(cmd)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+/// Find a language server executable: on `PATH` first, then where its usual
+/// installer puts it. Returns the command to spawn — the bare name when it is
+/// on `PATH`, an absolute path otherwise.
+///
+/// `PATH` alone is not enough: a launchd- or systemd-started process (the
+/// rustclaw daemon) gets `/usr/bin:/bin:...` without `~/.cargo/bin`, and every
+/// extract it ran silently fell back to tree-sitter (ISS-095).
+pub fn locate_server(name: &str) -> Option<String> {
+    locate_server_in(name, std::env::var_os("PATH").as_deref(), &fallback_dirs(name))
+}
+
+/// Install locations to try after `PATH`, most specific first.
+fn fallback_dirs(name: &str) -> Vec<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let mut dirs = Vec::new();
+    match name {
+        "rust-analyzer" => {
+            if let Some(cargo_home) = std::env::var_os("CARGO_HOME") {
+                dirs.push(PathBuf::from(cargo_home).join("bin"));
+            }
+            if let Some(h) = &home {
+                dirs.push(h.join(".cargo/bin"));
+            }
+        }
+        _ => {
+            if let Some(h) = &home {
+                dirs.push(h.join(".local/bin"));
+            }
+            dirs.push(PathBuf::from("/opt/homebrew/bin"));
+            dirs.push(PathBuf::from("/usr/local/bin"));
+        }
+    }
+    dirs
+}
+
+fn locate_server_in(name: &str, path: Option<&std::ffi::OsStr>, fallbacks: &[PathBuf]) -> Option<String> {
+    let on_path = path
+        .map(|p| std::env::split_paths(p).any(|d| is_executable(&d.join(name))))
+        .unwrap_or(false);
+    if on_path {
+        return Some(name.to_string());
+    }
+    fallbacks
+        .iter()
+        .map(|d| d.join(name))
+        .find(|p| is_executable(p))
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+fn is_executable(p: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(p).map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0).unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        p.is_file()
+    }
 }
 
 impl LspClient {
@@ -1122,6 +1201,10 @@ pub fn refine_files(
 }
 
 /// Build a lookup table: (file_path, line) → node_id for resolving LSP definition targets.
+///
+/// Keys are `CodeNode::line`, which is **1-based**; `LspLocation::line` is
+/// 0-based. Look up with `location.line + 1` (ISS-094: without it, adjacent
+/// one-line methods resolved to the method above).
 pub fn build_definition_target_index(
     nodes: &[super::code_graph::CodeNode],
 ) -> HashMap<String, HashMap<u32, String>> {
@@ -1233,6 +1316,35 @@ mod tests {
             assert!(!config.command.is_empty());
             assert!(!config.extensions.is_empty());
         }
+    }
+
+    /// ISS-095: a server that is not on PATH but sits in its installer's
+    /// directory (rust-analyzer in ~/.cargo/bin under a launchd PATH) is found,
+    /// by absolute path.
+    #[cfg(unix)]
+    #[test]
+    fn locate_server_finds_a_server_off_path_in_a_fallback_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("cargo/bin");
+        let empty = tmp.path().join("empty");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&empty).unwrap();
+        let exe = bin.join("rust-analyzer");
+        std::fs::write(&exe, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let path = std::env::join_paths([&empty]).unwrap();
+        let found = locate_server_in("rust-analyzer", Some(&path), std::slice::from_ref(&bin));
+        assert_eq!(found.as_deref(), Some(exe.to_str().unwrap()));
+
+        // On PATH wins, and is returned as the bare name.
+        let path = std::env::join_paths([&bin]).unwrap();
+        assert_eq!(locate_server_in("rust-analyzer", Some(&path), &[]).as_deref(), Some("rust-analyzer"));
+
+        // A non-executable file is not a server.
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(locate_server_in("rust-analyzer", Some(&std::env::join_paths([&empty]).unwrap()), &[bin]), None);
     }
 
     #[test]

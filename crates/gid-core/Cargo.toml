@@ -1,10 +1,13 @@
 [package]
 name = "gid-core"
-version = "0.3.2"
+version = "0.3.4"
 edition = "2021"
 description = "Graph-Indexed Development core library — graph-based project management and code analysis for AI agents"
 license = "MIT"
-repository = "https://github.com/tonioyeme/graph-indexed-development"
+repository = "https://github.com/tonitangpotato/graph-indexed-development"
+authors = ["tonitangpotato"]
+# Only the library ships (2026-12-01): no backups, no internal files.
+include = ["/src/**", "/Cargo.toml", "/README.md", "/LICENSE*"]
 keywords = ["graph", "development", "ai", "agent", "code-analysis"]
 categories = ["development-tools", "data-structures"]
 

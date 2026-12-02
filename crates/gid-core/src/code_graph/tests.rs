@@ -97,9 +97,11 @@ def caller():
             file_imported_names: &empty_imported,
             class_init_map: &empty_class_init,
             node_pkg_map: &node_pkg_map,
+            class_names: &HashSet::new(),
+            project_modules: &HashSet::new(),
         };
 
-        extract_calls_from_tree(
+        let _ = extract_calls_from_tree(
             root,
             &py_call_ctx,
             &mut edges,
@@ -1715,6 +1717,8 @@ impl ToTitleCase for str {
             body_hash: None,
             end_line: Some(1),
             complexity: None,
+            unresolved_calls: Vec::new(),
+            value_refs: Vec::new(),
         }
     }
 

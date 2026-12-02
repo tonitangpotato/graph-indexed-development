@@ -653,7 +653,7 @@ dependencies = [
 
 [[package]]
 name = "gid-core"
-version = "0.3.2"
+version = "0.3.4"
 dependencies = [
  "agentctl-auth 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "anyhow",

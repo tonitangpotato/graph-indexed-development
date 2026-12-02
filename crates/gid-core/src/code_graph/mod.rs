@@ -6,6 +6,7 @@
 //! - Edges: imports, calls, inherits, defined_in
 
 pub mod types;
+pub mod value_flow;
 pub(crate) mod lang;
 mod extract;
 mod query;

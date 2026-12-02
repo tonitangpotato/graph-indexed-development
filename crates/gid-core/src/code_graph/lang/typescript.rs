@@ -232,6 +232,8 @@ pub(crate) fn extract_typescript_node(
                 body_hash: compute_ts_body_hash(node, source),
                 end_line: Some(node.end_position().row + 1),
                 complexity: None,
+                unresolved_calls: Vec::new(),
+                value_refs: Vec::new(),
             });
 
             edges.push(CodeEdge::defined_in(&interface_id, file_id));
@@ -269,6 +271,8 @@ pub(crate) fn extract_typescript_node(
                 body_hash: compute_ts_body_hash(node, source),
                 end_line: Some(node.end_position().row + 1),
                 complexity: None,
+                unresolved_calls: Vec::new(),
+                value_refs: Vec::new(),
             });
 
             edges.push(CodeEdge::defined_in(&func_id, file_id));
@@ -310,6 +314,8 @@ pub(crate) fn extract_typescript_node(
                                 body_hash: compute_ts_body_hash(node, source),
                                 end_line: Some(node.end_position().row + 1),
                                 complexity: None,
+                                unresolved_calls: Vec::new(),
+                                value_refs: Vec::new(),
                             });
 
                             edges.push(CodeEdge::defined_in(&func_id, file_id));
@@ -348,6 +354,8 @@ pub(crate) fn extract_typescript_node(
                 body_hash: compute_ts_body_hash(node, source),
                 end_line: Some(node.end_position().row + 1),
                 complexity: None,
+                unresolved_calls: Vec::new(),
+                value_refs: Vec::new(),
             });
 
             edges.push(CodeEdge::defined_in(&enum_id, file_id));
@@ -383,6 +391,8 @@ pub(crate) fn extract_typescript_node(
                 body_hash: compute_ts_body_hash(node, source),
                 end_line: Some(node.end_position().row + 1),
                 complexity: None,
+                unresolved_calls: Vec::new(),
+                value_refs: Vec::new(),
             });
 
             edges.push(CodeEdge::defined_in(&type_id, file_id));
@@ -440,6 +450,8 @@ pub(crate) fn extract_typescript_node(
                     body_hash: compute_ts_body_hash(node, source),
                     end_line: Some(node.end_position().row + 1),
                     complexity: None,
+                    unresolved_calls: Vec::new(),
+                    value_refs: Vec::new(),
                 });
 
                 edges.push(CodeEdge::defined_in(&module_id, file_id));
@@ -500,6 +512,8 @@ pub(crate) fn extract_typescript_class(
         body_hash: compute_ts_body_hash(node, source),
         end_line: Some(node.end_position().row + 1),
         complexity: None,
+        unresolved_calls: Vec::new(),
+        value_refs: Vec::new(),
     });
 
     edges.push(CodeEdge::defined_in(&class_id, file_id));
@@ -619,6 +633,8 @@ pub(crate) fn extract_typescript_method(
         body_hash: compute_ts_body_hash(node, source),
         end_line: Some(node.end_position().row + 1),
         complexity: None,
+        unresolved_calls: Vec::new(),
+        value_refs: Vec::new(),
     });
 
     edges.push(CodeEdge {

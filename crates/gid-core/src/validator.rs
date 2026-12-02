@@ -19,6 +19,18 @@ pub struct MissingRef {
     pub edge_from: String,
     pub edge_to: String,
     pub missing_node: String,
+    /// Existing node ids that equal `missing_node` ignoring ASCII case
+    /// (ISS-061). Non-empty means the edge points at a real node under a
+    /// differently-cased id — a mis-cased reference, not a missing node.
+    /// More than one entry means the intended target is ambiguous.
+    pub case_matches: Vec<String>,
+}
+
+impl MissingRef {
+    /// True when the endpoint differs from existing node(s) only by case.
+    pub fn is_case_mismatch(&self) -> bool {
+        !self.case_matches.is_empty()
+    }
 }
 
 #[derive(Debug)]
@@ -70,10 +82,20 @@ impl std::fmt::Display for ValidationResult {
         }
 
         for mr in &self.missing_refs {
-            lines.push(format!(
-                "Missing node '{}' referenced by edge {} → {}",
-                mr.missing_node, mr.edge_from, mr.edge_to
-            ));
+            match mr.case_matches.as_slice() {
+                [] => lines.push(format!(
+                    "Missing node '{}' referenced by edge {} → {}",
+                    mr.missing_node, mr.edge_from, mr.edge_to
+                )),
+                [actual] => lines.push(format!(
+                    "Edge {} → {} references '{}', which differs only in case from existing node '{}' (case mismatch; `gid repair --case-mismatch` rewrites it)",
+                    mr.edge_from, mr.edge_to, mr.missing_node, actual
+                )),
+                many => lines.push(format!(
+                    "Edge {} → {} references '{}', which differs only in case from {} existing nodes ({}) — ambiguous case mismatch, fix by hand",
+                    mr.edge_from, mr.edge_to, mr.missing_node, many.len(), many.join(", ")
+                )),
+            }
         }
 
         for cycle in &self.cycles {
@@ -103,6 +125,20 @@ impl std::fmt::Display for ValidationResult {
 
         write!(f, "✗ {} issues found:\n  {}", self.issue_count(), lines.join("\n  "))
     }
+}
+
+/// Map from ASCII-lowercased node id to every existing id with that folding
+/// (deduplicated, in first-seen order). Used to recognise endpoints that
+/// differ from a real node only by case (ISS-061).
+pub(crate) fn case_fold_index(graph: &Graph) -> HashMap<String, Vec<String>> {
+    let mut by_folded: HashMap<String, Vec<String>> = HashMap::new();
+    for n in &graph.nodes {
+        let ids = by_folded.entry(n.id.to_ascii_lowercase()).or_default();
+        if !ids.contains(&n.id) {
+            ids.push(n.id.clone());
+        }
+    }
+    by_folded
 }
 
 /// Validator for graph integrity.
@@ -144,23 +180,23 @@ impl<'a> Validator<'a> {
         let node_ids: HashSet<&str> = self.graph.nodes.iter()
             .map(|n| n.id.as_str())
             .collect();
+        let by_folded = case_fold_index(self.graph);
+        let case_matches = |id: &str| -> Vec<String> {
+            by_folded.get(&id.to_ascii_lowercase()).cloned().unwrap_or_default()
+        };
 
         let mut missing = Vec::new();
 
         for edge in &self.graph.edges {
-            if !node_ids.contains(edge.from.as_str()) {
-                missing.push(MissingRef {
-                    edge_from: edge.from.clone(),
-                    edge_to: edge.to.clone(),
-                    missing_node: edge.from.clone(),
-                });
-            }
-            if !node_ids.contains(edge.to.as_str()) {
-                missing.push(MissingRef {
-                    edge_from: edge.from.clone(),
-                    edge_to: edge.to.clone(),
-                    missing_node: edge.to.clone(),
-                });
+            for endpoint in [&edge.from, &edge.to] {
+                if !node_ids.contains(endpoint.as_str()) {
+                    missing.push(MissingRef {
+                        edge_from: edge.from.clone(),
+                        edge_to: edge.to.clone(),
+                        missing_node: endpoint.clone(),
+                        case_matches: case_matches(endpoint),
+                    });
+                }
             }
         }
 

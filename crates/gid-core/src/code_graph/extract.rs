@@ -64,6 +64,10 @@ fn collect_source_files(
     // Collect partial path candidates: partial → Vec<file_id>
     // We defer insertion so we can detect ambiguous partials (same basename in different dirs).
     let mut partial_candidates: HashMap<String, Vec<String>> = HashMap::new();
+    // ISS-091: the same rules `gid ignore` reports (defaults incl. venv/.venv,
+    // plus .gidignore and .gitignore) — before this, a project's venv was
+    // walked and extracted (agent-dialogue: 1 own file, 1087 extracted).
+    let ignore = crate::ignore::load_ignore_list(dir);
 
     for entry in WalkDir::new(dir)
         .follow_links(false)
@@ -75,6 +79,10 @@ fn collect_source_files(
             // name starts with '.' (e.g. temp dirs like .tmpXXXX).
             if e.depth() == 0 {
                 return true;
+            }
+            let rel = e.path().strip_prefix(dir).unwrap_or(e.path()).to_string_lossy();
+            if ignore.should_ignore(&rel, e.file_type().is_dir()) {
+                return false;
             }
             let name = e.file_name().to_str().unwrap_or("");
             !name.starts_with('.')
@@ -265,6 +273,11 @@ pub(crate) struct CallExtractionMaps {
     pub class_init_map: HashMap<String, Vec<(String, String)>>,
     /// node_id -> package_dir: enables package-scoped name resolution.
     pub node_pkg_map: HashMap<String, String>,
+    /// Every project class name (Python constructor calls to classes that
+    /// inherit `__init__` resolve to the class, ISS-101).
+    pub class_names: HashSet<String>,
+    /// Dotted module names of the project's Python files (ISS-101).
+    pub project_modules: HashSet<String>,
 }
 
 /// Build helper maps needed for call edge extraction.
@@ -295,7 +308,28 @@ fn build_call_extraction_maps(state: &ExtractState) -> CallExtractionMaps {
         })
         .collect();
 
-    CallExtractionMaps { class_init_map, node_pkg_map }
+    let class_names: HashSet<String> = state
+        .nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::Class)
+        .map(|n| n.name.clone())
+        .collect();
+
+    // `pkg/sub/mod.py` → `pkg.sub.mod` (and `pkg/sub/__init__.py` → `pkg.sub`).
+    // Also every suffix (`sub.mod`, `mod`): imports may be written relative to
+    // a source root that is not the extract root.
+    let project_modules: HashSet<String> = state
+        .nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::File && n.file_path.ends_with(".py"))
+        .flat_map(|n| {
+            let p = n.file_path.trim_end_matches(".py").trim_end_matches("/__init__");
+            let parts: Vec<&str> = p.split('/').collect();
+            (0..parts.len()).map(move |i| parts[i..].join(".")).collect::<Vec<_>>()
+        })
+        .collect();
+
+    CallExtractionMaps { class_init_map, node_pkg_map, class_names, project_modules }
 }
 
 /// Extract call edges for a specific file (third pass in the pipeline).
@@ -307,6 +341,7 @@ fn extract_calls_for_file(
     state: &ExtractState,
     maps: &CallExtractionMaps,
     edges: &mut Vec<CodeEdge>,
+    visibility: &mut crate::code_graph::lang::python::PyVisibility,
 ) {
     let file_func_ids: HashSet<String> = state.nodes
         .iter()
@@ -337,13 +372,19 @@ fn extract_calls_for_file(
                     file_imported_names: &state.file_imported_names,
                     class_init_map: &maps.class_init_map,
                     node_pkg_map: &maps.node_pkg_map,
+                    class_names: &maps.class_names,
+                    project_modules: &maps.project_modules,
                 };
 
-                extract_calls_from_tree(
+                let vis = extract_calls_from_tree(
                     root,
                     &py_call_ctx,
                     edges,
                 );
+                visibility.unresolved.extend(vis.unresolved);
+                for (k, v) in vis.value_refs {
+                    visibility.value_refs.entry(k).or_default().extend(v);
+                }
             }
 
             // Test-to-source mapping for Python
@@ -432,6 +473,17 @@ fn extract_calls_for_file(
             }
         }
         Language::Unknown => {}
+    }
+}
+
+/// Attach what the call pass could not turn into edges to the nodes that made
+/// the calls (ISS-101). Replaces, not appends: every extract re-runs the call
+/// pass over every file, so these are always complete for the current code.
+fn attach_visibility(nodes: &mut [CodeNode], vis: crate::code_graph::lang::python::PyVisibility) {
+    let crate::code_graph::lang::python::PyVisibility { mut unresolved, mut value_refs } = vis;
+    for n in nodes.iter_mut() {
+        n.unresolved_calls = unresolved.remove(&n.id).unwrap_or_default();
+        n.value_refs = value_refs.remove(&n.id).unwrap_or_default();
     }
 }
 
@@ -1072,12 +1124,14 @@ impl CodeGraph {
         // Third pass: extract call edges
         // Take edges out to avoid simultaneous immutable borrow of `state` + mutable borrow of `state.edges`
         let mut edges = std::mem::take(&mut state.edges);
+        let mut visibility = crate::code_graph::lang::python::PyVisibility::default();
         for (rel_path, content, lang) in &file_entries {
             extract_calls_for_file(
                 rel_path, content, lang, &mut parser, &state,
-                &maps, &mut edges,
+                &maps, &mut edges, &mut visibility,
             );
         }
+        attach_visibility(&mut state.nodes, visibility);
         // Add cross-layer edges (ISS-009)
         edges.extend(file_module_edges);
         edges.extend(rust_test_edges);
@@ -1106,6 +1160,7 @@ impl CodeGraph {
             outgoing: HashMap::new(),
             incoming: HashMap::new(),
             node_index: HashMap::new(),
+            provenance: Default::default(),
         };
         graph.build_indexes();
         graph
@@ -1147,22 +1202,35 @@ impl CodeGraph {
             }
         };
 
-        // Try to load existing graph: first graph.yml, then code-graph.json (migration)
-        let graph_yml_path = gid_dir.join("graph.yml");
-        let json_path = gid_dir.join("code-graph.json");
-        let existing_graph = match Self::load_from_graph_yml(&graph_yml_path) {
+        // Load the prior code graph from the canonical store first (graph.db),
+        // then the legacy graph.yml / code-graph.json. Before this, only the
+        // legacy files were read: on a SQLite project they are stale or hold
+        // no code layer, so every incremental run started from an old graph
+        // and the saved code layer silently lost every file that had not
+        // changed since (rustclaw: 64 of 120 files; gid-rs: 82 of 120).
+        let existing_graph = match Self::load_prior_graph(gid_dir) {
             Some(g) => g,
-            None => match Self::load_graph_json(&json_path) {
-                Some(g) => {
-                    tracing::info!("Loaded graph from code-graph.json (migration fallback)");
-                    g
-                }
-                None => {
-                    tracing::info!("No prior graph found, performing full rebuild");
-                    return Self::do_full_rebuild(dir, gid_dir, meta_path, start);
-                }
-            },
+            None => {
+                tracing::info!("No prior graph found, performing full rebuild");
+                return Self::do_full_rebuild(dir, gid_dir, meta_path, start);
+            }
         };
+
+        // The metadata and the prior graph must describe the same files: an
+        // unchanged file is kept by *not* re-parsing it, which is only correct
+        // if the prior graph actually holds it. Any gap → full rebuild.
+        let prior_files: HashSet<&str> = existing_graph.nodes.iter()
+            .filter(|n| n.kind == NodeKind::File)
+            .map(|n| n.file_path.as_str())
+            .collect();
+        let missing = metadata.files.keys().filter(|f| !prior_files.contains(f.as_str())).count();
+        if missing > 0 {
+            tracing::warn!(
+                missing, recorded = metadata.files.len(),
+                "prior code graph is missing files the extract metadata lists; performing full rebuild"
+            );
+            return Self::do_full_rebuild(dir, gid_dir, meta_path, start);
+        }
 
         // Collect current files
         let mut module_map: HashMap<String, String> = HashMap::new();
@@ -1365,29 +1433,53 @@ impl CodeGraph {
         let saved_nodes = std::mem::take(&mut state.nodes);
         state.nodes = graph.nodes.clone();
         let maps = build_call_extraction_maps(&state);
-        state.nodes = saved_nodes;
 
-        // Phase 2b: Extract call edges for changed files only
-        let mut new_call_edges: Vec<CodeEdge> = Vec::new();
+        // Call resolution reads per-file imports and struct field types; they
+        // are only collected for files that were parsed. Read them for the
+        // unchanged files too, so their calls resolve as in a full extract.
         for (rel_path, content, lang) in &file_entries {
-            if !files_to_parse.contains(rel_path.as_str()) {
+            if files_to_parse.contains(rel_path.as_str()) {
                 continue;
             }
+            let mut scratch = HashMap::new();
+            if let Some(r) = parse_single_file(rel_path, content, lang, &mut parser, &mut scratch) {
+                if !r.imports.is_empty() {
+                    state.file_imported_names.insert(rel_path.clone(), r.imports);
+                }
+                state.all_struct_field_types.extend(r.struct_field_types);
+            }
+        }
+
+        // Phase 2b: Extract call edges for EVERY file, not just the changed ones
+        // (ISS-096). Resolving a call depends on every other file's symbols —
+        // `Alpha::new()` in an untouched file is wrong the moment `new` moves to
+        // `Beta` — and an unchanged file's stored edges were made by whichever
+        // extractor ran last (pre-ISS-094 ones resolved calls wrongly). Reusing
+        // them made incremental differ from full: 4/5 vs 5/5 of ISS-093's
+        // callers on gid-rs. Parsing stays incremental (nodes are per-file);
+        // this pass is cheap (all of gid-rs extracts in ~1.6 s).
+        graph.edges.retain(|e| e.relation != EdgeRelation::Calls);
+        let mut new_call_edges: Vec<CodeEdge> = Vec::new();
+        let mut visibility = crate::code_graph::lang::python::PyVisibility::default();
+        for (rel_path, content, lang) in &file_entries {
             extract_calls_for_file(
                 rel_path, content, lang, &mut parser, &state,
                 &maps,
                 &mut new_call_edges,
+                &mut visibility,
             );
         }
+        // extract_calls_for_file reads same-file functions from state.nodes;
+        // it held every node (above) for this pass. Restore.
+        state.nodes = saved_nodes;
 
         // Count edges per file for metadata
+        let file_of: HashMap<&str, &str> =
+            graph.nodes.iter().map(|n| (n.id.as_str(), n.file_path.as_str())).collect();
         for edge in &new_call_edges {
             // Determine which file this edge belongs to by looking at the source node's file
-            let source_file = graph.nodes.iter()
-                .find(|n| n.id == edge.from)
-                .map(|n| n.file_path.clone());
-            if let Some(fp) = source_file {
-                if let Some(fs) = new_file_states.get_mut(&fp) {
+            if let Some(fp) = file_of.get(edge.from.as_str()) {
+                if let Some(fs) = new_file_states.get_mut(*fp) {
                     fs.edge_count += 1;
                 }
             }
@@ -1410,6 +1502,7 @@ impl CodeGraph {
         // Deduplicate and finalize ALL edges
         let final_edges = dedup_and_finalize_edges(graph.edges, &graph.nodes);
         graph.edges = final_edges;
+        attach_visibility(&mut graph.nodes, visibility);
 
         // Remove phantom file nodes — files that don't exist on disk (ISS-007)
         let valid_file_paths: HashSet<&str> = file_entries.iter().map(|(p, _, _)| p.as_str()).collect();
@@ -1507,12 +1600,14 @@ impl CodeGraph {
         // Third pass: extract call edges
         // Take edges out to avoid simultaneous immutable borrow of `state` + mutable borrow of `state.edges`
         let mut edges = std::mem::take(&mut state.edges);
+        let mut visibility = crate::code_graph::lang::python::PyVisibility::default();
         for (rel_path, content, lang) in &file_entries {
             extract_calls_for_file(
                 rel_path, content, lang, &mut parser, &state,
-                &maps, &mut edges,
+                &maps, &mut edges, &mut visibility,
             );
         }
+        attach_visibility(&mut state.nodes, visibility);
         // Add cross-layer edges (ISS-009)
         edges.extend(file_module_edges);
         edges.extend(rust_test_edges);
@@ -1539,6 +1634,7 @@ impl CodeGraph {
             outgoing: HashMap::new(),
             incoming: HashMap::new(),
             node_index: HashMap::new(),
+            provenance: Default::default(),
         };
         graph.build_indexes();
 
@@ -1600,6 +1696,25 @@ impl CodeGraph {
                 tracing::warn!("Failed to save extract metadata: {}", e);
             }
         }
+    }
+
+    /// The prior code layer: `graph.db` (canonical) → `graph.yml` →
+    /// `code-graph.json`. The first source that has code nodes wins.
+    fn load_prior_graph(gid_dir: &Path) -> Option<Self> {
+        #[cfg(feature = "sqlite")]
+        if gid_dir.join("graph.db").is_file() {
+            match crate::storage::load_graph_auto(gid_dir, Some(crate::storage::StorageBackend::Sqlite)) {
+                Ok(g) => {
+                    let cg = graph_to_codegraph(&g);
+                    if !cg.nodes.is_empty() { return Some(cg); }
+                }
+                Err(e) => tracing::warn!("could not load graph.db for incremental extract: {e}"),
+            }
+        }
+        if let Some(g) = Self::load_from_graph_yml(&gid_dir.join("graph.yml")) { return Some(g); }
+        let g = Self::load_graph_json(&gid_dir.join("code-graph.json"))?;
+        tracing::info!("Loaded graph from code-graph.json (migration fallback)");
+        Some(g)
     }
 
     /// Load a CodeGraph from graph.yml by converting code-layer nodes.

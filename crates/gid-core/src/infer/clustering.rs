@@ -139,6 +139,20 @@ pub struct ClusterConfig {
     /// naturally has a few imports. The effective cutoff is
     /// `max(threshold * total_files, hub_min_degree)`.
     pub hub_min_degree: usize,
+    /// Optional percentile-based hub cutoff (ISS-068).
+    ///
+    /// When `Some(p)` (e.g. `0.95` for the top 5% by in-degree), a hub is
+    /// defined as a *distributional outlier*: its in-degree must exceed the
+    /// `p`-th percentile of the non-zero in-degree distribution. This is
+    /// robust to crate size, unlike the flat `hub_exclusion_threshold`
+    /// fraction-of-total which over-fires on mid-size crates (a file imported
+    /// by 6% of a 159-file crate is not infrastructure).
+    ///
+    /// The `hub_min_degree` floor still applies, so percentile mode never
+    /// fires on small graphs. When `None` (default), the legacy
+    /// `max(hub_exclusion_threshold * total_files, hub_min_degree)` cutoff
+    /// is used for full backward compatibility.
+    pub hub_percentile: Option<f64>,
     /// Per-relation edge weight overrides (ISS-049).
     ///
     /// Keys are edge `relation` strings (e.g. `"calls"`, `"imports"`,
@@ -168,6 +182,7 @@ impl Default for ClusterConfig {
             max_cluster_size: None,
             hub_exclusion_threshold: 0.05,
             hub_min_degree: 10,
+            hub_percentile: None,
             edge_weights: default_edge_weights(),
         }
     }
@@ -1959,6 +1974,7 @@ pub fn identify_hubs(
     idx_to_id: &[String],
     threshold: f64,
     min_degree: usize,
+    percentile: Option<f64>,
 ) -> HashSet<usize> {
     if threshold <= 0.0 || idx_to_id.is_empty() {
         return HashSet::new();
@@ -2026,10 +2042,34 @@ pub fn identify_hubs(
     }
 
     let total_files = idx_to_id.len();
-    // Cutoff = max(threshold * total_files, min_degree).
-    // The min_degree floor prevents hub exclusion from firing on small graphs
-    // where every file naturally has a few imports.
-    let cutoff = (threshold * total_files as f64).ceil().max(min_degree as f64) as usize;
+    // Cutoff selection (ISS-068):
+    //
+    // - Percentile mode (`percentile = Some(p)`): a hub is a distributional
+    //   outlier. Take the non-zero in-degree values, find the `p`-th
+    //   percentile, and use that as the cutoff. The `min_degree` floor still
+    //   applies so this never over-fires on small/sparse graphs. This is
+    //   robust to crate size — a 159-file crate and a 1500-file crate both
+    //   exclude only their true god-files instead of "any file imported by
+    //   more than X% of the codebase".
+    //
+    // - Legacy flat mode (`percentile = None`): cutoff = max(threshold *
+    //   total_files, min_degree). Kept for backward compatibility.
+    let cutoff = match percentile {
+        Some(p) if p > 0.0 && p < 1.0 => {
+            let mut degrees: Vec<usize> = in_degree.values().copied().collect();
+            if degrees.is_empty() {
+                return HashSet::new();
+            }
+            degrees.sort_unstable();
+            // Index of the p-th percentile in the sorted non-zero distribution.
+            // E.g. p=0.95 on 48 values → index 45 (the value 95% of files
+            // fall at or below). Files strictly above this are the tail hubs.
+            let rank = ((degrees.len() as f64 - 1.0) * p).round() as usize;
+            let pctl_value = degrees[rank.min(degrees.len() - 1)];
+            (pctl_value as f64).max(min_degree as f64) as usize
+        }
+        _ => (threshold * total_files as f64).ceil().max(min_degree as f64) as usize,
+    };
 
     let mut hub_indices: HashSet<usize> = HashSet::new();
     let mut hub_info: Vec<(usize, &str, usize)> = Vec::new(); // (idx, id, degree)
@@ -2050,9 +2090,12 @@ pub fn identify_hubs(
             .map(|(_, id, deg)| format!("{}({})", id, deg))
             .collect();
         eprintln!(
-            "🔌 Hub exclusion: {} files excluded (threshold: {:.0}%, cutoff: {}), top hubs: [{}]",
+            "🔌 Hub exclusion: {} files excluded ({}, cutoff: {}), top hubs: [{}]",
             hub_indices.len(),
-            threshold * 100.0,
+            match percentile {
+                Some(p) if p > 0.0 && p < 1.0 => format!("percentile: {:.0}%", p * 100.0),
+                _ => format!("threshold: {:.0}%", threshold * 100.0),
+            },
             cutoff,
             top5.join(", "),
         );
@@ -2169,7 +2212,7 @@ pub fn cluster(graph: &Graph, config: &ClusterConfig) -> Result<ClusterResult> {
     // adding synthetic edges (co-citation, symbol similarity, colocation).
     // This must happen on the ORIGINAL network to avoid circular reasoning.
     let (mut net, idx_to_id, excluded_hub_ids) = if config.hub_exclusion_threshold > 0.0 {
-        let hub_indices = identify_hubs(graph, &idx_to_id, config.hub_exclusion_threshold, config.hub_min_degree);
+        let hub_indices = identify_hubs(graph, &idx_to_id, config.hub_exclusion_threshold, config.hub_min_degree, config.hub_percentile);
         if hub_indices.is_empty() {
             (net, idx_to_id, Vec::new())
         } else {
@@ -4770,7 +4813,7 @@ mod tests {
         let (_, idx_to_id) = build_network(&g, &ClusterConfig::default());
         // threshold=0.05, min_degree=1 → cutoff = max(ceil(0.05*11), 1) = 1
         // hub.ts has in_degree=10 > 1 → hub
-        let hubs = identify_hubs(&g, &idx_to_id, 0.05, 1);
+        let hubs = identify_hubs(&g, &idx_to_id, 0.05, 1, None);
         assert!(
             !hubs.is_empty(),
             "hub.ts with in_degree=10 should be identified as a hub"
@@ -4802,11 +4845,11 @@ mod tests {
 
         // threshold=0.05, min_degree=1 → cutoff = max(ceil(0.05*20), 1) = 1
         // shared.ts(5) > 1 → hub
-        let hubs_low = identify_hubs(&g, &idx_to_id, 0.05, 1);
+        let hubs_low = identify_hubs(&g, &idx_to_id, 0.05, 1, None);
         assert!(!hubs_low.is_empty(), "Low threshold should catch shared.ts");
 
         // threshold=0.5 → cutoff = max(ceil(0.5*20), 1) = 10 → shared.ts(5) <= 10 → not a hub
-        let hubs_high = identify_hubs(&g, &idx_to_id, 0.5, 1);
+        let hubs_high = identify_hubs(&g, &idx_to_id, 0.5, 1, None);
         assert!(hubs_high.is_empty(), "High threshold should not catch shared.ts with in_degree=5");
     }
 
@@ -4920,6 +4963,65 @@ mod tests {
         // No infrastructure component should exist
         let infra = result.nodes.iter().find(|n| n.id == "infer:component:infrastructure");
         assert!(infra.is_none(), "Hub exclusion disabled should produce no infrastructure component");
+    }
+
+    #[test]
+    fn test_hub_percentile_selects_only_tail_outliers() {
+        // ISS-068 regression: the flat fraction-of-total threshold over-fires
+        // on mid-size crates. Construct a graded in-degree distribution where
+        // many files have a moderate in-degree (legit domain modules) and only
+        // one file is a true god-node. Percentile mode must exclude ONLY the
+        // god-node; the flat threshold would sweep up the moderate files too.
+        let mut g = Graph::default();
+        // 1 god-node, 1 importer pool, and 20 moderately-imported domain files.
+        g.nodes.push(make_file_node("src/god.ts"));
+        for i in 0..40 {
+            g.nodes.push(make_file_node(&format!("src/imp{}.ts", i)));
+        }
+        for i in 0..20 {
+            g.nodes.push(make_file_node(&format!("src/domain{}.ts", i)));
+        }
+        // god.ts imported by all 40 importers → in-degree 40 (clear outlier).
+        for i in 0..40 {
+            g.edges.push(Edge::new(
+                &format!("file:src/imp{}.ts", i),
+                "file:src/god.ts",
+                "imports",
+            ));
+        }
+        // each domain file imported by 12 importers → in-degree 12 (moderate,
+        // above the legacy min_degree=10 floor but NOT a true hub).
+        for d in 0..20 {
+            for i in 0..12 {
+                g.edges.push(Edge::new(
+                    &format!("file:src/imp{}.ts", i),
+                    &format!("file:src/domain{}.ts", d),
+                    "imports",
+                ));
+            }
+        }
+
+        let (_, idx_to_id) = build_network(&g, &ClusterConfig::default());
+
+        // Legacy flat mode: cutoff = max(ceil(0.05*61), 10) = 10. Both god.ts(40)
+        // AND all 20 domain files(12) exceed 10 → 21 files swept into infra.
+        let hubs_flat = identify_hubs(&g, &idx_to_id, 0.05, 10, None);
+        assert!(
+            hubs_flat.len() > 1,
+            "legacy flat mode over-fires (expected >1 hub, got {})",
+            hubs_flat.len(),
+        );
+
+        // Percentile mode (top 5%): the 21 non-zero in-degree values are
+        // [12×20, 40]. The 95th percentile sits at ~12, so cutoff = max(12,10)
+        // = 12; only god.ts(40) is strictly above → exactly 1 hub.
+        let hubs_pctl = identify_hubs(&g, &idx_to_id, 0.05, 10, Some(0.95));
+        assert_eq!(
+            hubs_pctl.len(),
+            1,
+            "percentile mode should isolate only the true god-node, got {} hubs",
+            hubs_pctl.len(),
+        );
     }
 
     #[test]

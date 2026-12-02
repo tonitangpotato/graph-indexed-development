@@ -23,7 +23,6 @@ use super::types::{
     ExecutionPlan, ExecutionResult, HarnessConfig,
     ExecutionEvent, VerifyResult, TaskInfo, TaskResult, NewTask,
 };
-use crate::code_graph::CodeGraph;
 
 use crate::advise::analyze as advise_analyze;
 use crate::storage::save_graph_auto;
@@ -416,7 +415,7 @@ pub async fn execute_plan(
         // Post-layer code graph extraction (GOAL-2.18, GOAL-2.19, GOAL-2.20)
         // Extract code nodes from source directory and merge into graph
         info!(layer = layer.index, "Running post-layer extract");
-        if let Err(e) = post_layer_extract(graph).await {
+        if let Err(e) = post_layer_extract(graph, gid_root).await {
             warn!(layer = layer.index, error = %e, "Post-layer extract failed (non-fatal)");
         }
     }
@@ -475,10 +474,14 @@ fn truncate(s: &str, max_len: usize) -> String {
 /// structural nodes (file, class, function).
 ///
 /// Satisfies: GOAL-2.18, GOAL-2.19, GOAL-2.20
-async fn post_layer_extract(graph: &mut Graph) -> Result<()> {
-    // Determine project root — look for Cargo.toml, package.json, etc.
-    // For now, assume current directory (caller should set cwd appropriately)
-    let project_root = std::env::current_dir()?;
+async fn post_layer_extract(graph: &mut Graph, gid_root: &Path) -> Result<()> {
+    // The project is the directory holding this plan's `.gid/` — not the
+    // process cwd, which belongs to whoever happened to start us (a test
+    // runner's cwd made every unit test extract gid-core itself).
+    let project_root = gid_root
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| anyhow::anyhow!("gid root {} has no parent", gid_root.display()))?;
     let src_dir = project_root.join("src");
     
     if !src_dir.exists() {
@@ -488,7 +491,10 @@ async fn post_layer_extract(graph: &mut Graph) -> Result<()> {
     }
 
     info!(project_root = %project_root.display(), "Extracting code graph");
-    let code_graph = CodeGraph::extract_from_dir(&src_dir);
+    // LSP-refined like every other extract. The provenance is not recorded
+    // here: this graph is saved by the caller, through whatever backend it
+    // uses, and the in-memory graph has no provenance slot.
+    let code_graph = crate::unify::extract_code_graph(&src_dir);
     
     // Convert CodeGraph → graph nodes/edges and merge into existing graph
     let (code_nodes, code_edges) = crate::unify::codegraph_to_graph_nodes(&code_graph, &project_root);
@@ -787,6 +793,26 @@ mod tests {
             design_ref: None,
             satisfies: vec![],
         }
+    }
+
+    /// The project for post-layer extract comes from `gid_root`, never the
+    /// process cwd: run from inside a crate with a `src/`, a plan rooted in
+    /// an empty project must extract nothing.
+    #[tokio::test]
+    async fn post_layer_extract_uses_the_plans_project_not_the_cwd() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gid = tmp.path().join(".gid");
+        std::fs::create_dir_all(&gid).unwrap();
+        // the test binary's cwd is crates/gid-core, which has a src/
+        assert!(std::env::current_dir().unwrap().join("src").is_dir());
+        let mut g = Graph::new();
+        post_layer_extract(&mut g, &gid).await.unwrap();
+        assert!(g.code_nodes().is_empty(), "extracted the cwd instead of the plan's project");
+
+        std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+        std::fs::write(tmp.path().join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+        post_layer_extract(&mut g, &gid).await.unwrap();
+        assert!(g.code_nodes().iter().any(|n| n.id.contains("lib.rs")), "{:?}", g.code_nodes().iter().map(|n| &n.id).collect::<Vec<_>>());
     }
 
     #[tokio::test]

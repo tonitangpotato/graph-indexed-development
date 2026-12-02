@@ -589,3 +589,84 @@ fn incremental_force_full_rebuild_even_with_existing_metadata() {
     assert_eq!(report.deleted, 0);
     assert_eq!(report.unchanged, 0);
 }
+
+/// gid-rs ISS-090: on a SQLite project the prior code layer lives in
+/// graph.db. Incremental extract used to read only graph.yml /
+/// code-graph.json — stale on such projects — so unchanged files (kept by
+/// not re-parsing) vanished from the result. Reproduces that: graph.db holds
+/// the full code layer, a stale graph.yml holds a subset, one file is added.
+#[cfg(feature = "sqlite")]
+#[test]
+fn incremental_reads_prior_code_layer_from_graph_db() {
+    use gid_core::storage::{save_graph_auto, StorageBackend};
+    use gid_core::unify::{codegraph_to_graph_nodes, merge_code_layer};
+    use gid_core::Graph;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("project");
+    let gid_dir = tmp.path().join("gid");
+    let meta_path = gid_dir.join("extract-meta.json");
+    std::fs::create_dir_all(&gid_dir).unwrap();
+    write_rs_file(&dir, "src/a.rs", "pub fn a() {}");
+    write_rs_file(&dir, "src/b.rs", "pub fn b() {}");
+
+    let (full, _) = CodeGraph::extract_incremental(&dir, &gid_dir, &meta_path, false).unwrap();
+    let to_graph = |cg: &CodeGraph| {
+        let (n, e) = codegraph_to_graph_nodes(cg, &dir);
+        let mut g = Graph::default();
+        merge_code_layer(&mut g, n, e);
+        g
+    };
+    save_graph_auto(&to_graph(&full), &gid_dir, Some(StorageBackend::Sqlite)).unwrap();
+    // A stale legacy graph.yml that only knows a.rs.
+    let mut stale = full.clone();
+    stale.nodes.retain(|n| n.file_path == "src/a.rs");
+    std::fs::write(gid_dir.join("graph.yml"), serde_yaml::to_string(&to_graph(&stale)).unwrap()).unwrap();
+
+    write_rs_file(&dir, "src/c.rs", "pub fn c() {}");
+    let (g2, rep) = CodeGraph::extract_incremental(&dir, &gid_dir, &meta_path, false).unwrap();
+    assert_eq!(rep.added, 1);
+    let files: std::collections::BTreeSet<&str> = g2.nodes.iter().filter(|n| n.kind == gid_core::code_graph::NodeKind::File).map(|n| n.file_path.as_str()).collect();
+    assert_eq!(files.into_iter().collect::<Vec<_>>(), vec!["src/a.rs", "src/b.rs", "src/c.rs"], "unchanged b.rs must survive");
+}
+
+/// Metadata that lists files the prior graph doesn't hold must not be
+/// trusted: full rebuild instead of silently dropping them.
+#[test]
+fn incremental_full_rebuild_when_prior_graph_lacks_recorded_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("project");
+    let gid_dir = tmp.path().join("gid");
+    let meta_path = gid_dir.join("extract-meta.json");
+    std::fs::create_dir_all(&gid_dir).unwrap();
+    write_rs_file(&dir, "src/a.rs", "pub fn a() {}");
+    write_rs_file(&dir, "src/b.rs", "pub fn b() {}");
+    let (full, _) = CodeGraph::extract_incremental(&dir, &gid_dir, &meta_path, false).unwrap();
+    let mut partial = full.clone();
+    partial.nodes.retain(|n| n.file_path == "src/a.rs");
+    save_code_graph(&gid_dir, &partial);
+
+    let (g2, rep) = CodeGraph::extract_incremental(&dir, &gid_dir, &meta_path, false).unwrap();
+    assert!(rep.full_rebuild, "gap between metadata and prior graph → full rebuild");
+    assert!(g2.nodes.iter().any(|n| n.file_path == "src/b.rs"));
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// ISS-091: extract walks with the same ignore rules `gid ignore` reports
+// ═══════════════════════════════════════════════════════════════════
+
+#[test]
+fn extract_skips_venv_and_gidignored_dirs() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("app.py"), "def own():\n    return 1\n").unwrap();
+    for sub in ["venv/lib/site-packages/pkg", ".venv/lib", "vendored"] {
+        std::fs::create_dir_all(root.join(sub)).unwrap();
+        std::fs::write(root.join(sub).join("dep.py"), "def dep():\n    return 2\n").unwrap();
+    }
+    std::fs::write(root.join(".gidignore"), "vendored/\n").unwrap();
+    let g = CodeGraph::extract_from_dir(root);
+    let files: Vec<&str> = g.nodes.iter().map(|n| n.file_path.as_str()).collect();
+    assert!(files.iter().any(|f| *f == "app.py"), "own file extracted: {files:?}");
+    assert!(!files.iter().any(|f| f.starts_with("venv/") || f.starts_with(".venv/") || f.starts_with("vendored/")), "ignored dirs walked: {files:?}");
+}

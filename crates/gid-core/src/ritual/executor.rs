@@ -462,13 +462,28 @@ impl GidCommandExecutor {
                 } else {
                     context.project_root.join(&args[0])
                 };
-                let code_graph = crate::code_graph::CodeGraph::extract_from_dir(&src_dir);
+                let code_graph = crate::unify::extract_code_graph(&src_dir);
                 let mut graph = load_graph_auto(&context.gid_root, None).unwrap_or_default();
                 let (code_nodes, code_edges) = crate::unify::codegraph_to_graph_nodes(&code_graph, &context.project_root);
                 crate::unify::merge_code_layer(&mut graph, code_nodes, code_edges);
                 let stats = graph.summary();
                 save_graph_auto(&graph, &context.gid_root, None).map_err(|e| anyhow::anyhow!("{e}"))?;
-                Ok(format!("Extracted code graph: {} total nodes, {} edges", stats.total_nodes, stats.total_edges))
+                crate::unify::record_provenance(&context.gid_root, &code_graph)?;
+                let exact = if code_graph.provenance.is_exact() {
+                    String::new()
+                } else {
+                    let why: Vec<String> = code_graph
+                        .provenance
+                        .unrefined()
+                        .iter()
+                        .map(|(l, r)| format!("{l}: {r}"))
+                        .collect();
+                    format!("\n⚠️ call graph not LSP-refined ({})", why.join("; "))
+                };
+                Ok(format!(
+                    "Extracted code graph: {} total nodes, {} edges{exact}",
+                    stats.total_nodes, stats.total_edges
+                ))
             }
             "plan" => {
                 let graph = load_graph_auto(&context.gid_root, None).map_err(|e| anyhow::anyhow!("{e}"))?;

@@ -7,6 +7,11 @@ use crate::code_graph::{CodeGraph, CodeNode, CodeEdge, NodeKind, EdgeRelation};
 
 /// Convert CodeGraph nodes and edges to graph-layer Nodes and Edges.
 /// All resulting nodes have `source: "extract"`, `node_type: "code"`, `status: Done`.
+/// Node metadata key holding [`crate::code_graph::types::UnresolvedCall`]s (ISS-101).
+pub const UNRESOLVED_CALLS_KEY: &str = "unresolved_calls";
+/// Node metadata key holding [`crate::code_graph::types::ValueRef`]s (ISS-101).
+pub const VALUE_REFS_KEY: &str = "value_refs";
+
 pub fn codegraph_to_graph_nodes(cg: &CodeGraph, _project_root: &std::path::Path) -> (Vec<Node>, Vec<Edge>) {
     let mut nodes = Vec::with_capacity(cg.nodes.len());
     let mut edges = Vec::with_capacity(cg.edges.len());
@@ -37,6 +42,12 @@ pub fn codegraph_to_graph_nodes(cg: &CodeGraph, _project_root: &std::path::Path)
         if !cn.decorators.is_empty() {
             node.metadata.insert("decorators".to_string(), serde_json::json!(cn.decorators));
         }
+        if !cn.unresolved_calls.is_empty() {
+            node.metadata.insert(UNRESOLVED_CALLS_KEY.to_string(), serde_json::json!(cn.unresolved_calls));
+        }
+        if !cn.value_refs.is_empty() {
+            node.metadata.insert(VALUE_REFS_KEY.to_string(), serde_json::json!(cn.value_refs));
+        }
         // Copy code-graph enrichment fields
         node.visibility = cn.visibility.clone();
         node.lang = cn.lang.clone();
@@ -62,6 +73,11 @@ pub fn codegraph_to_graph_nodes(cg: &CodeGraph, _project_root: &std::path::Path)
         }
         if ce.in_error_path {
             meta.insert("in_error_path".to_string(), serde_json::json!(true));
+        }
+        // Where the call is, so a graph read back can still be refined at the
+        // callee's name rather than by re-finding it textually (ISS-096).
+        if let (Some(l), Some(c)) = (ce.call_site_line, ce.call_site_column) {
+            meta.insert("call_site".to_string(), serde_json::json!([l, c]));
         }
         edge.metadata = Some(serde_json::Value::Object(meta));
         edges.push(edge);
@@ -107,6 +123,12 @@ pub fn graph_to_codegraph(graph: &Graph) -> CodeGraph {
             .and_then(|v| v.as_array())
             .map(|arr| arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
             .unwrap_or_default();
+        let unresolved_calls = n.metadata.get(UNRESOLVED_CALLS_KEY)
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let value_refs = n.metadata.get(VALUE_REFS_KEY)
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
 
         nodes.push(CodeNode {
             id: n.id.clone(),
@@ -124,7 +146,9 @@ pub fn graph_to_codegraph(graph: &Graph) -> CodeGraph {
             body_hash: n.body_hash.clone(),
             end_line: n.end_line,
             complexity: None,
-                    });
+            unresolved_calls,
+            value_refs,
+        });
     }
 
     for e in &code_edges_refs {
@@ -151,6 +175,10 @@ pub fn graph_to_codegraph(graph: &Graph) -> CodeGraph {
         let confidence = e.confidence.map(|c| c as f32)
             .or_else(|| meta.and_then(|m| m.get("confidence")).and_then(|v| v.as_f64()).map(|v| v as f32))
             .unwrap_or(1.0);
+        let call_site = meta
+            .and_then(|m| m.get("call_site"))
+            .and_then(|v| v.as_array())
+            .and_then(|a| Some((a.first()?.as_u64()? as u32, a.get(1)?.as_u64()? as u32)));
 
         edges.push(CodeEdge {
             from: e.from.clone(),
@@ -160,8 +188,8 @@ pub fn graph_to_codegraph(graph: &Graph) -> CodeGraph {
             call_count,
             in_error_path,
             confidence,
-            call_site_line: None,
-            call_site_column: None,
+            call_site_line: call_site.map(|(l, _)| l),
+            call_site_column: call_site.map(|(_, c)| c),
         });
     }
 
@@ -171,8 +199,91 @@ pub fn graph_to_codegraph(graph: &Graph) -> CodeGraph {
         outgoing: Default::default(),
         incoming: Default::default(),
         node_index: Default::default(),
+        provenance: Default::default(),
     };
     cg.build_indexes();
+    cg
+}
+
+/// The stored code graph for a project, with how its call edges were resolved.
+///
+/// Reads `.gid/graph.db`, then `.gid/graph.yml`; when neither holds a code
+/// layer, extracts from `dir`, refining with LSP when a server is available.
+/// The returned [`CodeGraph::provenance`] says how exact the call edges are,
+/// and is never left looking exact by omission (ISS-095).
+///
+/// Before this, the `code-*` commands read graph.yml only and otherwise
+/// re-extracted *without* LSP — the graph `gid extract` had refined was
+/// never used.
+pub fn load_code_graph_for(dir: &std::path::Path) -> CodeGraph {
+    let gid_dir = dir.join(".gid");
+
+    #[cfg(feature = "sqlite")]
+    {
+        let db = gid_dir.join("graph.db");
+        if db.is_file() {
+            if let Ok(g) = crate::storage::load_graph_from_sqlite(&db) {
+                if !g.code_nodes().is_empty() {
+                    let mut cg = graph_to_codegraph(&g);
+                    cg.provenance = crate::storage::load_call_graph_provenance(&db);
+                    return with_unknown_as_tree_sitter(cg, "stored graph has no record of LSP refinement");
+                }
+            }
+        }
+    }
+
+    let yml = gid_dir.join("graph.yml");
+    if yml.is_file() {
+        if let Ok(g) = crate::parser::load_graph(&yml) {
+            if !g.code_nodes().is_empty() {
+                let cg = graph_to_codegraph(&g);
+                return with_unknown_as_tree_sitter(cg, "graph.yml carries no record of LSP refinement");
+            }
+        }
+    }
+
+    extract_code_graph(dir)
+}
+
+/// Extract `dir` and refine its call edges with LSP — the one way to build a
+/// code layer. LSP is on by default everywhere (decided 2026-11-29: ~40s per
+/// build is accepted; without it ~4/5 of cross-file method callers are
+/// missed). When refinement cannot run, the provenance says so.
+pub fn extract_code_graph(dir: &std::path::Path) -> CodeGraph {
+    let mut cg = CodeGraph::extract_from_dir(dir);
+    if let Err(e) = cg.refine_with_lsp(dir) {
+        cg.provenance = crate::code_graph::CallGraphProvenance::tree_sitter_only(
+            &cg,
+            &format!("LSP refinement failed: {e}"),
+        );
+    }
+    cg
+}
+
+/// Record `cg`'s provenance next to the code layer just saved in `gid_dir`.
+///
+/// Must follow every save of a code layer into graph.db: otherwise the stored
+/// provenance describes the *previous* extract and a tree-sitter graph can
+/// carry an "lsp" label (ISS-095).
+pub fn record_provenance(gid_dir: &std::path::Path, cg: &CodeGraph) -> anyhow::Result<()> {
+    #[cfg(feature = "sqlite")]
+    {
+        let db = gid_dir.join("graph.db");
+        if db.is_file() {
+            crate::storage::save_call_graph_provenance(&db, &cg.provenance)
+                .map_err(|e| anyhow::anyhow!("save call-graph provenance: {e}"))?;
+        }
+    }
+    #[cfg(not(feature = "sqlite"))]
+    let _ = (gid_dir, cg);
+    Ok(())
+}
+
+/// An unknown provenance is reported as tree-sitter only, for `reason`.
+fn with_unknown_as_tree_sitter(mut cg: CodeGraph, reason: &str) -> CodeGraph {
+    if cg.provenance.is_unknown() {
+        cg.provenance = crate::code_graph::CallGraphProvenance::tree_sitter_only(&cg, reason);
+    }
     cg
 }
 
@@ -777,6 +888,7 @@ mod tests {
             outgoing: Default::default(),
             incoming: Default::default(),
             node_index: Default::default(),
+            provenance: Default::default(),
         };
         cg.build_indexes();
 

@@ -2,9 +2,12 @@
 //!
 //! Save snapshots with timestamps, list/diff/restore versions.
 
-// GOAL-3.1: SQLite backend snapshots use `save_snapshot_sqlite()` with rusqlite::backup::Backup
-// for atomic, consistent .db snapshots. YAML backend uses `save_snapshot()` with serde_yaml.
-// The rusqlite "backup" feature is enabled in Cargo.toml.
+// Snapshots are YAML for every backend: diffable, and ~2.5x smaller than a
+// vacuumed .db of the same graph. For sqlite graphs the snapshot also carries
+// the graph-describing `config` rows (`storage::SNAPSHOT_CONFIG_KEYS`, e.g.
+// call-graph provenance) under `storage_config`; restore writes them back.
+// `save_snapshot_sqlite()` (Backup API, .db files) is not used by the CLI —
+// `list_snapshots`/`restore` only read .yml.
 
 use std::path::{Path, PathBuf};
 use std::fs;
@@ -12,11 +15,56 @@ use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use crate::graph::Graph;
-use crate::parser::load_graph;  // for load_version() — history snapshots are always YAML
 use crate::storage::{load_graph_auto, save_graph_auto, StorageBackend};  // for restore()
 
 #[cfg(feature = "sqlite")]
 use sha2::{Sha256, Digest};
+
+/// On-disk snapshot: the graph plus backend-side state that describes it.
+/// `storage_config` is omitted when empty, so plain-graph snapshots (and all
+/// snapshots written before it existed) stay valid `Graph` YAML.
+#[derive(Debug, Clone, Default)]
+pub struct Snapshot {
+    pub graph: Graph,
+    pub storage_config: std::collections::BTreeMap<String, String>,
+}
+
+/// Wire form of [`Snapshot`]: `Graph`'s own fields side by side with
+/// `storage_config`, spelled out instead of `#[serde(flatten)]` (flatten
+/// buffers through an untyped map, which loses fidelity with serde_yaml).
+#[derive(Serialize, Deserialize)]
+struct SnapshotWire {
+    #[serde(default)]
+    project: Option<crate::graph::ProjectMeta>,
+    #[serde(default)]
+    nodes: Vec<crate::graph::Node>,
+    #[serde(default)]
+    edges: Vec<crate::graph::Edge>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    storage_config: std::collections::BTreeMap<String, String>,
+}
+
+impl Serialize for Snapshot {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        SnapshotWire {
+            project: self.graph.project.clone(),
+            nodes: self.graph.nodes.clone(),
+            edges: self.graph.edges.clone(),
+            storage_config: self.storage_config.clone(),
+        }
+        .serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for Snapshot {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let w = SnapshotWire::deserialize(d)?;
+        Ok(Snapshot {
+            graph: Graph { project: w.project, nodes: w.nodes, edges: w.edges },
+            storage_config: w.storage_config,
+        })
+    }
+}
 
 /// Maximum number of history entries to keep.
 const MAX_HISTORY_ENTRIES: usize = 50;
@@ -24,7 +72,8 @@ const MAX_HISTORY_ENTRIES: usize = 50;
 /// A history snapshot entry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HistoryEntry {
-    /// Filename of the snapshot (e.g., "2024-03-25T12-30-00Z.yml")
+    /// Filename of the snapshot (e.g., "2024-03-25T12-30-00.123Z.yml";
+    /// snapshots written before 2026-11-29 have no milliseconds)
     pub filename: String,
     /// ISO 8601 timestamp
     pub timestamp: String,
@@ -120,6 +169,22 @@ pub struct HistoryManager {
     history_dir: PathBuf,
 }
 
+/// The graph stored in `gid_dir` plus, for sqlite, its snapshot config.
+fn current_snapshot(gid_dir: &Path, backend: Option<StorageBackend>) -> Result<Snapshot> {
+    let graph = load_graph_auto(gid_dir, backend).map_err(|e| anyhow::anyhow!("{e}"))?;
+    #[allow(unused_mut)]
+    let mut storage_config = std::collections::BTreeMap::new();
+    #[cfg(feature = "sqlite")]
+    if crate::storage::resolve_backend(backend, gid_dir) == StorageBackend::Sqlite {
+        let db = gid_dir.join("graph.db");
+        if db.exists() {
+            storage_config = crate::storage::load_snapshot_config(&db)
+                .map_err(|e| anyhow::anyhow!("read storage config: {e}"))?;
+        }
+    }
+    Ok(Snapshot { graph, storage_config })
+}
+
 impl HistoryManager {
     /// Create a new history manager for the given .gid directory.
     pub fn new(gid_dir: &Path) -> Self {
@@ -139,24 +204,52 @@ impl HistoryManager {
     
     /// Save a snapshot of the current graph.
     pub fn save_snapshot(&self, graph: &Graph, message: Option<&str>) -> Result<String> {
+        self.write_snapshot(&Snapshot { graph: graph.clone(), storage_config: Default::default() }, message)
+    }
+
+    /// Save a snapshot of the graph currently stored in `gid_dir` under
+    /// `backend`, including its graph-describing storage config (sqlite).
+    pub fn save_current(&self, gid_dir: &Path, backend: Option<StorageBackend>, message: Option<&str>) -> Result<String> {
+        let snap = current_snapshot(gid_dir, backend)?;
+        self.write_snapshot(&snap, message)
+    }
+
+    fn write_snapshot(&self, snap: &Snapshot, message: Option<&str>) -> Result<String> {
         let start = std::time::Instant::now();
         self.ensure_dir()?;
         
-        let timestamp = Utc::now();
-        let filename = format!("{}.yml", timestamp.format("%Y-%m-%dT%H-%M-%SZ"));
-        let filepath = self.history_dir.join(&filename);
-        
         // Add message as a comment at the top if provided
         let yaml = if let Some(msg) = message {
-            format!("# {}\n{}", msg, serde_yaml::to_string(graph)?)
+            format!("# {}\n{}", msg, serde_yaml::to_string(snap)?)
         } else {
-            serde_yaml::to_string(graph)?
+            serde_yaml::to_string(snap)?
         };
-        
         let file_size = yaml.len();
-        fs::write(&filepath, &yaml)
-            .with_context(|| format!("Failed to save snapshot: {}", filepath.display()))?;
-        
+
+        // Millisecond names keep lexicographic order == chronological order
+        // (list and cleanup sort by name). `create_new` makes a same-instant
+        // save retry with a fresh timestamp instead of overwriting.
+        let mut attempts = 0;
+        let filename = loop {
+            let name = format!("{}.yml", Utc::now().format("%Y-%m-%dT%H-%M-%S%.3fZ"));
+            let filepath = self.history_dir.join(&name);
+            match fs::OpenOptions::new().write(true).create_new(true).open(&filepath) {
+                Ok(mut f) => {
+                    use std::io::Write;
+                    f.write_all(yaml.as_bytes())
+                        .with_context(|| format!("Failed to save snapshot: {}", filepath.display()))?;
+                    break name;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempts < 1000 => {
+                    attempts += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(e) => {
+                    return Err(e).with_context(|| format!("Failed to save snapshot: {}", filepath.display()));
+                }
+            }
+        };
+
         // Clean up old history entries
         self.cleanup()?;
         
@@ -331,13 +424,20 @@ impl HistoryManager {
     
     /// Load a historical version by filename.
     pub fn load_version(&self, filename: &str) -> Result<Graph> {
+        Ok(self.load_snapshot(filename)?.graph)
+    }
+
+    /// Load a historical version including its storage config.
+    pub fn load_snapshot(&self, filename: &str) -> Result<Snapshot> {
         let filepath = self.history_dir.join(filename);
         
         if !filepath.exists() {
             bail!("History version not found: {}", filename);
         }
-        
-        load_graph(&filepath)
+        let content = fs::read_to_string(&filepath)
+            .with_context(|| format!("Failed to read snapshot: {}", filepath.display()))?;
+        serde_yaml::from_str(&content)
+            .with_context(|| format!("Failed to parse snapshot: {}", filepath.display()))
     }
     
     /// Compute diff between two graphs.
@@ -433,17 +533,22 @@ impl HistoryManager {
     /// Restore a historical version to the main graph file.
     pub fn restore(&self, version: &str, gid_dir: &Path, backend: Option<StorageBackend>) -> Result<()> {
         let start = std::time::Instant::now();
-        let historical = self.load_version(version)?;
+        let historical = self.load_snapshot(version)?;
         
         // Save current state to history first
-        if let Ok(current) = load_graph_auto(gid_dir, backend) {
-            if !current.nodes.is_empty() || !current.edges.is_empty() {
-                self.save_snapshot(&current, Some("Auto-snapshot before restore"))?;
+        if let Ok(current) = current_snapshot(gid_dir, backend) {
+            if !current.graph.nodes.is_empty() || !current.graph.edges.is_empty() {
+                self.write_snapshot(&current, Some("Auto-snapshot before restore"))?;
             }
         }
         
         // Write the historical version as the current graph
-        save_graph_auto(&historical, gid_dir, backend).map_err(|e| anyhow::anyhow!("{e}"))?;
+        save_graph_auto(&historical.graph, gid_dir, backend).map_err(|e| anyhow::anyhow!("{e}"))?;
+        #[cfg(feature = "sqlite")]
+        if crate::storage::resolve_backend(backend, gid_dir) == StorageBackend::Sqlite {
+            crate::storage::restore_snapshot_config(&gid_dir.join("graph.db"), &historical.storage_config)
+                .map_err(|e| anyhow::anyhow!("restore storage config: {e}"))?;
+        }
         
         let elapsed = start.elapsed();
         tracing::info!(
@@ -483,7 +588,7 @@ impl HistoryManager {
 mod tests {
     use super::*;
     use crate::graph::{Node, Edge, NodeStatus, ProjectMeta};
-    use crate::parser::save_graph;
+    use crate::parser::{load_graph, save_graph};
     use tempfile::TempDir;
     
     #[test]
@@ -579,7 +684,7 @@ mod tests {
             .with_tags(vec!["rust".to_string(), "backend".to_string()])
             .with_priority(10);
         node.node_type = Some("task".to_string());
-        node.assigned_to = Some("potato".to_string());
+        node.assigned_to = Some("alice".to_string());
         node.file_path = Some("src/main.rs".to_string());
         node.lang = Some("rust".to_string());
         node.start_line = Some(42);
@@ -625,7 +730,7 @@ mod tests {
         assert_eq!(n.description.as_deref(), Some("A complex task with all fields populated"));
         assert_eq!(n.tags, vec!["rust", "backend"]);
         assert_eq!(n.priority, Some(10));
-        assert_eq!(n.assigned_to.as_deref(), Some("potato"));
+        assert_eq!(n.assigned_to.as_deref(), Some("alice"));
         assert_eq!(n.file_path.as_deref(), Some("src/main.rs"));
         assert_eq!(n.lang.as_deref(), Some("rust"));
         assert_eq!(n.start_line, Some(42));
@@ -1192,7 +1297,7 @@ mod tests {
             .with_status(NodeStatus::Blocked)
             .with_description("Blocked on dependencies")
             .with_tags(vec!["urgent".to_string(), "backend".to_string()]);
-        node.assigned_to = Some("potato".to_string());
+        node.assigned_to = Some("alice".to_string());
         node.priority = Some(5);
         graph.add_node(node);
         graph.add_edge(Edge::new("task-1", "task-2", "blocks"));
@@ -1212,7 +1317,7 @@ mod tests {
         assert_eq!(n.status, NodeStatus::Blocked);
         assert_eq!(n.description.as_deref(), Some("Blocked on dependencies"));
         assert_eq!(n.tags, vec!["urgent", "backend"]);
-        assert_eq!(n.assigned_to.as_deref(), Some("potato"));
+        assert_eq!(n.assigned_to.as_deref(), Some("alice"));
         assert_eq!(n.priority, Some(5));
         assert_eq!(restored.edges.len(), 1);
         assert_eq!(restored.edges[0].relation, "blocks");
@@ -1448,10 +1553,12 @@ mod tests {
         let graph = Graph::new();
         let filename = mgr.save_snapshot(&graph, None).unwrap();
 
-        // Should match pattern: YYYY-MM-DDTHH-MM-SSZ.yml
+        // Pattern: YYYY-MM-DDTHH-MM-SS.mmmZ.yml — millisecond resolution so
+        // same-second saves get distinct names that still sort chronologically.
         assert!(filename.ends_with("Z.yml"), "Filename should end with Z.yml: {}", filename);
         assert!(filename.contains('T'), "Filename should contain T separator: {}", filename);
-        assert_eq!(filename.len(), 24, "Timestamp filename should be 24 chars: {}", filename);
+        assert_eq!(filename.len(), 28, "Timestamp filename should be 28 chars: {}", filename);
+        assert_eq!(&filename[19..20], ".", "millisecond separator: {}", filename);
     }
 
     #[test]

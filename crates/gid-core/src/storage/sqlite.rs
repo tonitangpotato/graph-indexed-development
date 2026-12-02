@@ -119,6 +119,18 @@ impl<'a> Drop for FkGuard<'a> {
     }
 }
 
+/// Percent-encode a filesystem path for an SQLite `file:` URI.
+fn uri_path(path: &std::path::Path) -> String {
+    let mut out = String::new();
+    for c in path.to_string_lossy().chars() {
+        match c {
+            '%' | '?' | '#' => out.push_str(&format!("%{:02X}", c as u32)),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 // ── SqliteStorage struct ───────────────────────────────────
 
 pub struct SqliteStorage {
@@ -127,6 +139,25 @@ pub struct SqliteStorage {
 }
 
 impl SqliteStorage {
+    /// Read a value from the `config` table. `None` when the key is absent.
+    pub fn get_config_value(&self, key: &str) -> Result<Option<String>, StorageError> {
+        let conn = self.conn.borrow();
+        match conn.query_row("SELECT value FROM config WHERE key = ?", params![key], |r| r.get(0)) {
+            Ok(v) => Ok(Some(v)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Write a value to the `config` table; `None` deletes the key.
+    pub fn set_config_value(&self, key: &str, value: Option<&str>) -> Result<(), StorageError> {
+        let conn = self.conn.borrow();
+        match value {
+            Some(v) => conn.execute("INSERT OR REPLACE INTO config (key, value) VALUES (?, ?)", params![key, v])?,
+            None => conn.execute("DELETE FROM config WHERE key = ?", params![key])?,
+        };
+        Ok(())
+    }
     /// Open (or create) a SQLite database at the given path.
     ///
     /// Runs PRAGMAs for performance and correctness, then applies the schema DDL.
@@ -142,6 +173,18 @@ impl SqliteStorage {
     /// silently running with FK disabled.
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, StorageError> {
         let path = path.into();
+        // A read-only file would fail later on the first PRAGMA/DDL write with
+        // SQLite's generic "attempt to write a readonly database". Say why.
+        if std::fs::metadata(&path).map(|m| m.permissions().readonly()).unwrap_or(false) {
+            return Err(StorageError::Io {
+                op: StorageOp::Open,
+                detail: format!(
+                    "graph database {} is read-only (file permissions); this command needs to write it",
+                    path.display()
+                ),
+                source: None,
+            });
+        }
         let conn = Connection::open(&path).map_err(|e| StorageError::Sqlite {
             op: StorageOp::Open,
             detail: format!("failed to open database at {}: {}", path.display(), e),
@@ -196,6 +239,48 @@ impl SqliteStorage {
             conn: RefCell::new(conn),
             path,
         })
+    }
+
+    /// Open an existing database for reading only: no DDL, no migrations, no
+    /// journal-mode change — nothing is written, so it works on a read-only
+    /// file (e.g. a frozen `chmod 444` graph) and never upgrades a DB as a side
+    /// effect of a read. Writes through this handle fail with SQLITE_READONLY.
+    pub fn open_read_only(path: impl Into<PathBuf>) -> Result<Self, StorageError> {
+        use rusqlite::OpenFlags;
+        let path = path.into();
+        let open = |uri: &str, extra: OpenFlags| {
+            Connection::open_with_flags(
+                uri,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | extra,
+            )
+        };
+        let plain = format!("file:{}?mode=ro", uri_path(&path));
+        let conn = match open(&plain, OpenFlags::SQLITE_OPEN_NO_MUTEX)
+            .and_then(|c| c.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0)).map(|_| c))
+        {
+            Ok(c) => c,
+            // A WAL database whose -shm cannot be created/written (read-only
+            // directory or sidecars) cannot be opened even read-only. If the
+            // file itself is read-only nobody can be writing it, so reading it
+            // as immutable is safe; otherwise surface the real error.
+            Err(e) if std::fs::metadata(&path).map(|m| m.permissions().readonly()).unwrap_or(false) => {
+                let immutable = format!("file:{}?mode=ro&immutable=1", uri_path(&path));
+                open(&immutable, OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(|e2| StorageError::Sqlite {
+                    op: StorageOp::Open,
+                    detail: format!("failed to open {} read-only: {}; immutable retry: {}", path.display(), e, e2),
+                    source: Some(Box::new(e2)),
+                })?
+            }
+            Err(e) => {
+                return Err(StorageError::Sqlite {
+                    op: StorageOp::Open,
+                    detail: format!("failed to open {} read-only: {}", path.display(), e),
+                    source: Some(Box::new(e)),
+                })
+            }
+        };
+        conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+        Ok(Self { conn: RefCell::new(conn), path })
     }
 
     /// Return the path to the underlying database file.
@@ -452,7 +537,9 @@ fn row_to_node(row: &rusqlite::Row) -> rusqlite::Result<Node> {
         body: row.get(23)?,
         created_at: row.get(24)?,
         updated_at: row.get(25)?,
-        doc_path: row.get(26)?, // ISS-058 schema_version 2 (appended column)
+        // ISS-058 schema_version 2 (appended column). A pre-v2 DB opened
+        // read-only cannot be migrated, so the column may be absent.
+        doc_path: if row.as_ref().column_count() > 26 { row.get(26)? } else { None },
         // Loaded separately via load_node_extras
         tags: Vec::new(),
         metadata: HashMap::new(),
@@ -466,8 +553,12 @@ fn put_node_on<C: std::ops::Deref<Target = Connection>>(
     conn: &C,
     node: &Node,
 ) -> Result<(), StorageError> {
+    // Upsert, NOT `INSERT OR REPLACE`: REPLACE is delete+insert, and with
+    // foreign_keys=ON the delete cascades to this node's edges, tags,
+    // metadata and knowledge. Callers that write one node (incremental
+    // saves, remote backends) would silently lose every edge of it.
     conn.execute(
-        "INSERT OR REPLACE INTO nodes (
+        "INSERT INTO nodes (
             id, title, status, description, node_type,
             file_path, lang, start_line, end_line, signature,
             visibility, doc_comment, body_hash, node_kind,
@@ -483,7 +574,33 @@ fn put_node_on<C: std::ops::Deref<Target = Connection>>(
             ?20, ?21, ?22, ?23,
             ?24, ?25, ?26,
             ?27
-        )",
+        ) ON CONFLICT(id) DO UPDATE SET
+            title = excluded.title,
+            status = excluded.status,
+            description = excluded.description,
+            node_type = excluded.node_type,
+            file_path = excluded.file_path,
+            lang = excluded.lang,
+            start_line = excluded.start_line,
+            end_line = excluded.end_line,
+            signature = excluded.signature,
+            visibility = excluded.visibility,
+            doc_comment = excluded.doc_comment,
+            body_hash = excluded.body_hash,
+            node_kind = excluded.node_kind,
+            owner = excluded.owner,
+            source = excluded.source,
+            repo = excluded.repo,
+            priority = excluded.priority,
+            assigned_to = excluded.assigned_to,
+            parent_id = excluded.parent_id,
+            depth = excluded.depth,
+            complexity = excluded.complexity,
+            is_public = excluded.is_public,
+            body = excluded.body,
+            created_at = excluded.created_at,
+            updated_at = excluded.updated_at,
+            doc_path = excluded.doc_path",
         params![
             node.id,
             node.title,
@@ -1423,7 +1540,7 @@ mod tests {
         node.doc_comment = Some("/// Does important stuff".into());
         node.body_hash = Some("abc123def456".into());
         node.node_kind = Some("method".into());
-        node.owner = Some("potato".into());
+        node.owner = Some("alice".into());
         node.source = Some("code_extract".into());
         node.repo = Some("gid-rs".into());
         node.priority = Some(3);
@@ -1464,7 +1581,7 @@ mod tests {
         assert_eq!(loaded.doc_comment.as_deref(), Some("/// Does important stuff"));
         assert_eq!(loaded.body_hash.as_deref(), Some("abc123def456"));
         assert_eq!(loaded.node_kind.as_deref(), Some("method"));
-        assert_eq!(loaded.owner.as_deref(), Some("potato"));
+        assert_eq!(loaded.owner.as_deref(), Some("alice"));
         assert_eq!(loaded.source.as_deref(), Some("code_extract"));
         assert_eq!(loaded.repo.as_deref(), Some("gid-rs"));
         assert_eq!(loaded.priority, Some(3));
@@ -1502,6 +1619,21 @@ mod tests {
         assert_eq!(loaded.status, NodeStatus::Done);
         assert_eq!(loaded.description.as_deref(), Some("updated desc"));
         assert_eq!(s.get_node_count().unwrap(), 1); // still just one node
+    }
+
+    /// Re-putting a node must keep its edges in both directions. With
+    /// `INSERT OR REPLACE` + `ON DELETE CASCADE` they were silently dropped.
+    #[test]
+    fn test_put_node_upsert_keeps_edges() {
+        let s = temp_storage();
+        s.put_node(&Node::new("a", "A")).unwrap();
+        s.put_node(&Node::new("b", "B")).unwrap();
+        s.put_node(&Node::new("c", "C")).unwrap();
+        s.add_edge(&Edge::new("a", "b", "depends_on")).unwrap();
+        s.add_edge(&Edge::new("c", "a", "depends_on")).unwrap();
+        s.put_node(&Node::new("a", "A renamed").with_status(NodeStatus::Done)).unwrap();
+        assert_eq!(s.get_node("a").unwrap().unwrap().title, "A renamed");
+        assert_eq!(s.get_edge_count().unwrap(), 2, "edges of a re-put node must survive");
     }
 
     #[test]
@@ -1692,12 +1824,12 @@ mod tests {
     fn test_query_by_owner() {
         let s = temp_storage();
         let mut n1 = Node::new("n1", "Owned");
-        n1.owner = Some("potato".into());
+        n1.owner = Some("alice".into());
         let n2 = Node::new("n2", "Unowned");
         s.put_node(&n1).unwrap();
         s.put_node(&n2).unwrap();
 
-        let results = s.query_nodes(&NodeFilter::new().with_owner("potato")).unwrap();
+        let results = s.query_nodes(&NodeFilter::new().with_owner("alice")).unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].id, "n1");
     }

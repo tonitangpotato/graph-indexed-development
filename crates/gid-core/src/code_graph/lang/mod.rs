@@ -1,4 +1,5 @@
 pub(crate) mod python;
+pub(crate) mod python_bindings;
 pub(crate) mod rust_lang;
 pub(crate) mod typescript;
 

@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::types::*;
 
@@ -47,6 +47,28 @@ impl CodeGraph {
     #[inline]
     pub fn node_by_id(&self, node_id: &str) -> Option<&CodeNode> {
         self.node_index.get(node_id).map(|&i| &self.nodes[i])
+    }
+
+    /// LSP language ids (`rust`, `python`, `typescript`) of the files that
+    /// have outgoing call edges. TypeScript and JavaScript count as one, the
+    /// way the TypeScript server handles both. Does not need built indexes.
+    pub fn call_edge_languages(&self) -> std::collections::BTreeSet<String> {
+        let file_of: HashMap<&str, &str> =
+            self.nodes.iter().map(|n| (n.id.as_str(), n.file_path.as_str())).collect();
+        self.edges
+            .iter()
+            .filter(|e| e.relation == EdgeRelation::Calls)
+            .filter_map(|e| file_of.get(e.from.as_str()))
+            .map(|f| {
+                let ext = f.rsplit('.').next().unwrap_or("");
+                match crate::lsp_client::extension_to_language_id(ext) {
+                    "javascript" => "typescript",
+                    other => other,
+                }
+            })
+            .filter(|l| *l != "plaintext")
+            .map(str::to_string)
+            .collect()
     }
 
     /// Get all callers of a function/method.

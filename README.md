@@ -173,9 +173,9 @@ gid visual --format mermaid  # See the architecture
 
 | Package | Version | Install |
 |---------|---------|---------|
-| [**gid-core**](./crates/gid-core) | v0.3.1 | `cargo add gid-core` |
+| [**gid-core**](./crates/gid-core) | v0.3.4 | `cargo add gid-core` |
 | [**gid-dev-cli**](./crates/gid-cli) | v0.3.1 | `cargo install gid-dev-cli` |
-| [**MCP Server**](./packages/mcp) | npm | `npx graph-indexed-development-mcp` |
+| [**MCP Server**](https://www.npmjs.com/package/graph-indexed-development-mcp) | npm | `npx graph-indexed-development-mcp` |
 
 ### Feature Flags (gid-core)
 
@@ -378,7 +378,7 @@ graph-indexed-development/
 
 - 📄 [GID Paper](https://zenodo.org/records/18425984) — Formal methodology (Zenodo)
 - 📐 [GID Methodology](https://github.com/tonitangpotato/graph-indexed-development-principle) — Specification and examples
-- 🗂️ [Artifact Layer](docs/ARTIFACT.md) — File-first model: identity, default Layout, placeholder vocabulary, relation discovery (ISS-053)
+- 🗂️ Artifact Layer — File-first model: identity, default Layout, placeholder vocabulary, relation discovery (ISS-053)
 
 ---
 
@@ -388,4 +388,4 @@ graph-indexed-development/
 
 ## Author
 
-**Toni Tang** — [@tonitangpotato](https://github.com/tonitangpotato)
+**tonitangpotato** — [@tonitangpotato](https://github.com/tonitangpotato)

@@ -124,7 +124,8 @@ impl std::str::FromStr for StorageBackend {
 /// plus project metadata, and assembles them into a `Graph` struct.
 #[cfg(feature = "sqlite")]
 pub fn load_graph_from_sqlite(db_path: &std::path::Path) -> Result<crate::Graph, StorageError> {
-    let storage = SqliteStorage::open(db_path)?;
+    // Reading must not write: no DDL/migration, works on read-only files.
+    let storage = SqliteStorage::open_read_only(db_path)?;
 
     // Load project metadata
     let project = storage.get_project_meta()?;
@@ -155,6 +156,73 @@ pub fn load_graph_from_sqlite(db_path: &std::path::Path) -> Result<crate::Graph,
         nodes,
         edges,
     })
+}
+
+/// `config` key holding the code layer's [`crate::CallGraphProvenance`] as JSON.
+pub const CALL_GRAPH_PROVENANCE_KEY: &str = "call_graph_provenance";
+
+/// Record how the code layer's call edges in `db_path` were resolved
+/// (ISS-095). Written by `gid extract` after it saves the code layer.
+#[cfg(feature = "sqlite")]
+pub fn save_call_graph_provenance(
+    db_path: &std::path::Path,
+    provenance: &crate::CallGraphProvenance,
+) -> Result<(), StorageError> {
+    let storage = SqliteStorage::open(db_path)?;
+    let json = serde_json::to_string(provenance).map_err(|e| StorageError::InvalidData {
+        op: StorageOp::Write,
+        detail: format!("serialize call-graph provenance: {e}"),
+        source: None,
+    })?;
+    storage.set_config_value(CALL_GRAPH_PROVENANCE_KEY, Some(&json))
+}
+
+/// `config` keys that describe the stored graph itself and therefore travel
+/// with it in history snapshots. Without them a restored LSP-refined graph
+/// would come back as "unknown precision" (or, worse, keep the provenance of
+/// whatever graph it replaced).
+pub const SNAPSHOT_CONFIG_KEYS: &[&str] = &[CALL_GRAPH_PROVENANCE_KEY];
+
+/// Read the [`SNAPSHOT_CONFIG_KEYS`] present in `db_path` (read-only).
+#[cfg(feature = "sqlite")]
+pub fn load_snapshot_config(
+    db_path: &std::path::Path,
+) -> Result<std::collections::BTreeMap<String, String>, StorageError> {
+    let storage = SqliteStorage::open_read_only(db_path)?;
+    let mut out = std::collections::BTreeMap::new();
+    for key in SNAPSHOT_CONFIG_KEYS {
+        if let Some(v) = storage.get_config_value(key)? {
+            out.insert((*key).to_string(), v);
+        }
+    }
+    Ok(out)
+}
+
+/// Make the [`SNAPSHOT_CONFIG_KEYS`] in `db_path` exactly `config`: keys
+/// absent from `config` are deleted (a snapshot that recorded no provenance
+/// restores to "unknown", not to the replaced graph's provenance).
+#[cfg(feature = "sqlite")]
+pub fn restore_snapshot_config(
+    db_path: &std::path::Path,
+    config: &std::collections::BTreeMap<String, String>,
+) -> Result<(), StorageError> {
+    let storage = SqliteStorage::open(db_path)?;
+    for key in SNAPSHOT_CONFIG_KEYS {
+        storage.set_config_value(key, config.get(*key).map(String::as_str))?;
+    }
+    Ok(())
+}
+
+/// How the stored code layer's call edges were resolved. A graph with no
+/// record (written before ISS-095, or by a path that does not record it)
+/// comes back unknown, which readers treat as unrefined.
+#[cfg(feature = "sqlite")]
+pub fn load_call_graph_provenance(db_path: &std::path::Path) -> crate::CallGraphProvenance {
+    SqliteStorage::open_read_only(db_path)
+        .ok()
+        .and_then(|s| s.get_config_value(CALL_GRAPH_PROVENANCE_KEY).ok().flatten())
+        .and_then(|j| serde_json::from_str(&j).ok())
+        .unwrap_or_default()
 }
 
 /// Save a complete `Graph` to a SQLite database.
@@ -196,6 +264,116 @@ pub fn save_graph_to_sqlite(graph: &crate::Graph, db_path: &std::path::Path) -> 
     }
 
     Ok(())
+}
+
+/// What a graph looked like when it was last loaded or saved, as hashes —
+/// enough to compute the next incremental save without holding a second copy
+/// of every node (code graphs carry source bodies).
+#[derive(Debug, Clone, Default)]
+pub struct GraphFingerprint {
+    nodes: std::collections::HashMap<String, u64>,
+    edges: std::collections::HashMap<(String, String, String), u64>,
+    project: u64,
+}
+
+/// Order-independent hash of a JSON value (object keys sorted), so a
+/// `HashMap` field that iterates differently is not a change.
+fn canon_hash(v: &serde_json::Value) -> u64 {
+    use std::hash::{Hash, Hasher};
+    fn feed(v: &serde_json::Value, h: &mut std::collections::hash_map::DefaultHasher) {
+        match v {
+            serde_json::Value::Object(m) => {
+                let mut ks: Vec<&String> = m.keys().collect();
+                ks.sort();
+                7u8.hash(h);
+                for k in ks { k.hash(h); feed(&m[k], h); }
+            }
+            serde_json::Value::Array(a) => { 8u8.hash(h); a.len().hash(h); for x in a { feed(x, h); } }
+            other => { 9u8.hash(h); other.to_string().hash(h); }
+        }
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    feed(v, &mut h);
+    h.finish()
+}
+
+fn hash_of<T: serde::Serialize>(x: &T) -> u64 {
+    canon_hash(&serde_json::to_value(x).unwrap_or(serde_json::Value::Null))
+}
+
+impl GraphFingerprint {
+    pub fn of(g: &crate::Graph) -> Self {
+        let mut edges = std::collections::HashMap::new();
+        for e in &g.edges {
+            edges.entry((e.from.clone(), e.to.clone(), e.relation.clone())).or_insert_with(|| hash_of(e));
+        }
+        Self {
+            nodes: g.nodes.iter().map(|n| (n.id.clone(), hash_of(n))).collect(),
+            edges,
+            project: hash_of(&g.project),
+        }
+    }
+    pub fn project_changed(&self, g: &crate::Graph) -> bool { self.project != hash_of(&g.project) }
+
+    /// Batch operations that turn the fingerprinted graph into `after`.
+    ///
+    /// Edges are keyed by `(from, to, relation)`; duplicates collapse to the
+    /// first occurrence, and an edge whose weight/confidence/metadata changed
+    /// becomes `RemoveEdge` + `AddEdge`. A vanished node yields only
+    /// `DeleteNode` — every backend's `DeleteNode` removes the node's incident
+    /// edges itself (ISS-037). Order: deletes, node puts, edge removes, edge
+    /// adds.
+    pub fn diff(&self, after: &crate::Graph) -> Vec<BatchOp> {
+        use std::collections::{HashMap, HashSet};
+        let a_ids: HashSet<&str> = after.nodes.iter().map(|n| n.id.as_str()).collect();
+        let mut a_edges: HashMap<(String, String, String), &crate::Edge> = HashMap::new();
+        for e in &after.edges { a_edges.entry((e.from.clone(), e.to.clone(), e.relation.clone())).or_insert(e); }
+        let deleted: HashSet<&str> = self.nodes.keys().map(|s| s.as_str()).filter(|id| !a_ids.contains(id)).collect();
+        let gone = |k: &(String, String, String)| deleted.contains(k.0.as_str()) || deleted.contains(k.1.as_str());
+
+        let mut ops = Vec::new();
+        let mut dels: Vec<&&str> = deleted.iter().collect();
+        dels.sort();
+        for id in dels { ops.push(BatchOp::DeleteNode(id.to_string())); }
+        for n in &after.nodes {
+            if self.nodes.get(&n.id) != Some(&hash_of(n)) { ops.push(BatchOp::PutNode(n.clone())); }
+        }
+        for (k, h) in &self.edges {
+            match a_edges.get(k) {
+                None if gone(k) => {}
+                Some(e) if hash_of(*e) == *h => {}
+                _ => ops.push(BatchOp::RemoveEdge { from: k.0.clone(), to: k.1.clone(), relation: k.2.clone() }),
+            }
+        }
+        for (k, e) in &a_edges {
+            let same = !gone(k) && self.edges.get(k) == Some(&hash_of(*e));
+            if !same { ops.push(BatchOp::AddEdge((*e).clone())); }
+        }
+        ops
+    }
+}
+
+/// Batch operations that turn `before` into `after`. See [`GraphFingerprint::diff`].
+pub fn graph_diff(before: &crate::Graph, after: &crate::Graph) -> Vec<BatchOp> {
+    GraphFingerprint::of(before).diff(after)
+}
+
+/// Write only what changed since `before` (what this caller last loaded or
+/// saved). Unlike [`save_graph_to_sqlite`], rows other processes wrote since
+/// then are left alone. Returns the number of operations applied.
+#[cfg(feature = "sqlite")]
+pub fn save_graph_diff_to_sqlite(before: &GraphFingerprint, after: &crate::Graph, db_path: &std::path::Path) -> Result<usize, StorageError> {
+    let storage = SqliteStorage::open(db_path)?;
+    let ops = before.diff(after);
+    if !ops.is_empty() {
+        // Same FK handling as the full save: graphs may hold edges whose
+        // endpoint is not a node.
+        storage.execute_migration_batch(&ops)?;
+    }
+    if before.project_changed(after) {
+        if let Some(ref m) = after.project { storage.set_project_meta(m)?; }
+    }
+    Ok(ops.len())
 }
 
 // =============================================================================
@@ -272,6 +450,98 @@ pub fn save_graph_auto(
         StorageBackend::Sqlite => {
             Err("SQLite backend not available (compile with --features sqlite)".into())
         }
+    }
+}
+
+#[cfg(test)]
+#[cfg(feature = "sqlite")]
+mod diff_tests {
+    use super::*;
+    use crate::{Edge, Graph, Node, NodeStatus};
+
+    fn g(nodes: &[(&str, &str)], edges: &[(&str, &str)]) -> Graph {
+        let mut g = Graph::default();
+        for (id, t) in nodes { g.add_node(Node::new(id, t)); }
+        for (f, t) in edges { g.edges.push(Edge::new(f, t, "depends_on")); }
+        g
+    }
+    fn kinds(ops: &[BatchOp]) -> Vec<&'static str> {
+        let mut v: Vec<_> = ops.iter().map(|o| match o {
+            BatchOp::PutNode(_) => "put", BatchOp::DeleteNode(_) => "del",
+            BatchOp::AddEdge(_) => "add", BatchOp::RemoveEdge { .. } => "rm", _ => "other" }).collect();
+        v.sort(); v
+    }
+
+    #[test]
+    fn unchanged_graph_is_no_ops() {
+        let a = g(&[("a", "A"), ("b", "B")], &[("a", "b")]);
+        assert!(graph_diff(&a, &a.clone()).is_empty());
+    }
+    #[test]
+    fn one_changed_node_is_one_put() {
+        let a = g(&[("a", "A"), ("b", "B")], &[("a", "b")]);
+        let mut b = a.clone();
+        b.nodes[0].status = NodeStatus::Done;
+        b.nodes[0].metadata.insert("k".into(), serde_json::json!(1));
+        let ops = graph_diff(&a, &b);
+        assert_eq!(kinds(&ops), ["put"]);
+        assert!(matches!(&ops[0], BatchOp::PutNode(n) if n.id == "a"));
+    }
+    #[test]
+    fn added_edge_and_node() {
+        let a = g(&[("a", "A")], &[]);
+        let b = g(&[("a", "A"), ("c", "C")], &[("c", "a")]);
+        assert_eq!(kinds(&graph_diff(&a, &b)), ["add", "put"]);
+    }
+    #[test]
+    fn deleted_node_takes_its_edges_without_rm_ops() {
+        let a = g(&[("a", "A"), ("b", "B"), ("c", "C")], &[("a", "b"), ("b", "c"), ("a", "c")]);
+        let b = g(&[("a", "A"), ("c", "C")], &[("a", "c")]);
+        assert_eq!(kinds(&graph_diff(&a, &b)), ["del"]);
+    }
+    #[test]
+    fn removed_edge_only() {
+        let a = g(&[("a", "A"), ("b", "B")], &[("a", "b")]);
+        let b = g(&[("a", "A"), ("b", "B")], &[]);
+        assert_eq!(kinds(&graph_diff(&a, &b)), ["rm"]);
+    }
+    #[test]
+    fn changed_edge_weight_is_rm_plus_add() {
+        let a = g(&[("a", "A"), ("b", "B")], &[("a", "b")]);
+        let mut b = a.clone();
+        b.edges[0].weight = Some(0.5);
+        assert_eq!(kinds(&graph_diff(&a, &b)), ["add", "rm"]);
+    }
+    #[test]
+    fn metadata_key_order_is_not_a_change() {
+        let mut a = g(&[("a", "A")], &[]);
+        for k in ["x", "y", "z", "w", "v"] { a.nodes[0].metadata.insert(k.into(), serde_json::json!(k)); }
+        let mut b = g(&[("a", "A")], &[]);
+        for k in ["v", "w", "z", "y", "x"] { b.nodes[0].metadata.insert(k.into(), serde_json::json!(k)); }
+        assert!(graph_diff(&a, &b).is_empty());
+    }
+
+    /// The point of incremental saves: a row another process wrote since our
+    /// snapshot survives our save; the full save would have erased it.
+    #[test]
+    fn diff_save_keeps_concurrent_writers_rows() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = dir.path().join("graph.db");
+        let base = g(&[("a", "A"), ("b", "B")], &[("a", "b")]);
+        save_graph_to_sqlite(&base, &db).unwrap();
+        // Another process adds a node + edge.
+        let mut other = load_graph_from_sqlite(&db).unwrap();
+        other.add_node(Node::new("x", "from CLI"));
+        other.edges.push(Edge::new("x", "a", "depends_on"));
+        save_graph_diff_to_sqlite(&GraphFingerprint::of(&base), &other, &db).unwrap();
+        // We, still holding `base`, complete task a.
+        let mut mine = base.clone();
+        mine.nodes[0].status = NodeStatus::Done;
+        assert_eq!(save_graph_diff_to_sqlite(&GraphFingerprint::of(&base), &mine, &db).unwrap(), 1);
+        let disk = load_graph_from_sqlite(&db).unwrap();
+        assert!(disk.get_node("x").is_some(), "other writer's node lost");
+        assert_eq!(disk.get_node("a").unwrap().status, NodeStatus::Done);
+        assert_eq!(disk.edges.len(), 2, "edges: {:?}", disk.edges);
     }
 }
 

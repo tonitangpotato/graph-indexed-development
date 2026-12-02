@@ -21,6 +21,6 @@ anyhow = { workspace = true }
 tokio = { version = "1", features = ["full"] }
 async-trait = "0.1"
 dirs = "6"
-agentctl-auth = { path = "../../../agentctl/crates/agentctl-auth", version = "0.1.0" }
+agentctl-auth = "0.1.0"
 notify = "6"
 ctrlc = "3"

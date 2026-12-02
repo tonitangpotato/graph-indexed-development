@@ -372,7 +372,7 @@ name: review-design
 description: Some description
 file_policy: forbidden
 version: "1.1.0"
-author: potato
+author: alice
 triggers:
   patterns:
     - "review design"

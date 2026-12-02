@@ -13,13 +13,12 @@ use anyhow::{anyhow, Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use gid_core::{
     Graph, Node, Edge, NodeStatus, TaskSpec,
-    load_graph, save_graph,
     parser::find_graph_file_walk_up,
     query::QueryEngine,
     validator::Validator,
     CodeGraph, CodeNode, NodeKind, analyze_impact_with_filters, format_impact_for_llm,
     assess_complexity_from_graph, assess_risk_level,
-    unify::{codegraph_to_graph_nodes, merge_code_layer, graph_to_codegraph},
+    unify::{codegraph_to_graph_nodes, merge_code_layer},
     // New modules
     HistoryManager,
     render, VisualFormat,
@@ -63,7 +62,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Initialize a new .gid/graph.yml in current directory
+    /// Initialize a new graph (.gid/graph.db; --backend yaml for the legacy graph.yml)
     Init {
         /// Project name
         #[arg(short, long)]
@@ -78,6 +77,17 @@ enum Commands {
         /// Filter by layer: code, project, all (default: all)
         #[arg(long, value_enum, default_value = "all")]
         layer: LayerFilter,
+    },
+
+    /// Inspect the loop-engine recursion stack (ISS-069).
+    ///
+    /// The loop engine stores each recursion frame on a graph node, so the
+    /// stack outlives the process that built it. These subcommands read that
+    /// stack: what the tree looks like, what the scheduler would do next, and
+    /// whether the tree is still structurally sound after a reload.
+    Loop {
+        #[command(subcommand)]
+        action: LoopAction,
     },
 
     /// Validate the graph (cycles, orphans, missing refs).
@@ -139,6 +149,11 @@ enum Commands {
         /// Remove self-referential edges (from == to).
         #[arg(long)]
         self_edges: bool,
+
+        /// Rewrite edge endpoints that differ from exactly one existing node id
+        /// only by case (e.g. `ISS-052` → `iss-052`). Ambiguous ones are reported only.
+        #[arg(long)]
+        case_mismatch: bool,
 
         /// Enable all repair categories.
         #[arg(long)]
@@ -379,6 +394,19 @@ enum Commands {
         /// Directory to extract from
         #[arg(short, long, default_value = ".")]
         dir: PathBuf,
+    },
+
+    /// Value flow from a diff to its use points, with the inputs that
+    /// exercise each use (ISS-102; Python and Rust)
+    ValueFlow {
+        /// Unified diff of the change (`-` = stdin)
+        diff: PathBuf,
+        /// Directory the project's modules are importable from (e.g. src/)
+        #[arg(short, long, default_value = ".")]
+        dir: PathBuf,
+        /// Maximum hops to follow a value (losses beyond it are reported)
+        #[arg(long, default_value_t = 6)]
+        depth: usize,
     },
 
     /// Analyze impact of changing files
@@ -644,6 +672,28 @@ enum Commands {
         /// Maximum files per component (oversized clusters are split)
         #[arg(long)]
         max_cluster_size: Option<usize>,
+
+        /// Random-walker teleportation rate (default: 0.05). Lower keeps the
+        /// walker inside communities longer; code graphs work best at 0.01–0.05.
+        #[arg(long)]
+        teleportation_rate: Option<f64>,
+
+        /// Hub-exclusion threshold as fraction of total files (default: 0.05).
+        /// Set to 0 to disable hub exclusion entirely. Legacy flat mode;
+        /// prefer --hub-percentile on mid-size crates.
+        #[arg(long)]
+        hub_exclusion: Option<f64>,
+
+        /// Minimum absolute in-degree to qualify as a hub (default: 10).
+        #[arg(long)]
+        hub_min_degree: Option<usize>,
+
+        /// Percentile-based hub cutoff (ISS-068), e.g. 0.95 for the top 5% by
+        /// in-degree. Distribution-aware: isolates true god-files without
+        /// sweeping up moderately-imported domain modules. Overrides the flat
+        /// --hub-exclusion fraction when set.
+        #[arg(long)]
+        hub_percentile: Option<f64>,
 
         /// Override per-relation edge weight (repeatable). Format: `relation=weight`.
         ///
@@ -1041,6 +1091,26 @@ fn apply_layer_filter(graph: &Graph, layer: LayerFilter) -> Graph {
     }
 }
 
+/// Subcommands for `gid loop`.
+#[derive(Subcommand, Debug)]
+enum LoopAction {
+    /// Show the frame tree: goals, depth, status, and inherited constraints.
+    Tree {
+        /// Include provisional frames, which the driver will not execute.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Report what the scheduler would do next, without doing it.
+    ///
+    /// Read-only by design: the point is to be able to look before running.
+    Next,
+    /// Check a reloaded frame tree for structural damage.
+    ///
+    /// Catches trees edited outside the engine's constructors, where the
+    /// invariants the driver relies on have quietly stopped holding.
+    Check,
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
@@ -1049,10 +1119,14 @@ fn main() -> Result<()> {
     let backend_arg = cli.backend.clone();
 
     match cli.command {
-        Commands::Init { name, desc } => cmd_init(name, desc, cli.json),
+        Commands::Init { name, desc } => cmd_init(name, desc, backend_arg, cli.json),
         Commands::Read { layer } => {
             let ctx = resolve_graph_ctx(cli.graph, backend_arg)?;
             cmd_read_ctx(&ctx, layer, cli.json)
+        }
+        Commands::Loop { action } => {
+            let ctx = resolve_graph_ctx(cli.graph, backend_arg)?;
+            cmd_loop(&ctx, action, cli.json)
         }
         Commands::Validate { check_drift } => {
             let ctx = resolve_graph_ctx(cli.graph, backend_arg)?;
@@ -1068,6 +1142,7 @@ fn main() -> Result<()> {
             duplicate_nodes,
             duplicate_edges,
             self_edges,
+            case_mismatch,
             all,
             dry_run,
             yes,
@@ -1083,6 +1158,7 @@ fn main() -> Result<()> {
                     duplicate_nodes,
                     duplicate_edges,
                     self_edges,
+                    case_mismatch,
                 }
             };
             cmd_repair_ctx(&ctx, opts, dry_run, yes, no_backup, cli.json)
@@ -1209,6 +1285,7 @@ fn main() -> Result<()> {
         Commands::CodeSymptoms { problem, tests, dir } => cmd_code_symptoms(&dir, &problem, &tests, cli.json),
         Commands::CodeTrace { symptoms, depth, max_chains, dir } => cmd_code_trace(&dir, &symptoms, depth, max_chains, cli.json),
         Commands::CodeComplexity { nodes, dir } => cmd_code_complexity(&dir, &nodes, cli.json),
+        Commands::ValueFlow { diff, dir, depth } => cmd_value_flow(&dir, &diff, depth, cli.json),
         Commands::CodeImpact { files, dir, relation, min_confidence } => cmd_code_impact(&dir, &files, relation.as_deref(), min_confidence, cli.json),
         Commands::CodeSnippets { keywords, max_lines, dir } => cmd_code_snippets(&dir, &keywords, max_lines, cli.json),
         Commands::Schema { dir } => cmd_schema(&dir, cli.json),
@@ -1325,7 +1402,7 @@ fn main() -> Result<()> {
         Commands::Watch { dir, debounce, no_lsp, no_semantify } => {
             cmd_watch(&dir, debounce, no_lsp, no_semantify, cli.graph.as_ref())
         }
-        Commands::Infer { level, phase, model, no_llm, dry_run, format, max_tokens, source, hierarchical, num_trials, min_community_size, max_cluster_size, edge_weights } => {
+        Commands::Infer { level, phase, model, no_llm, dry_run, format, max_tokens, source, hierarchical, num_trials, min_community_size, max_cluster_size, teleportation_rate, hub_exclusion, hub_min_degree, hub_percentile, edge_weights } => {
             let ctx = resolve_graph_ctx(cli.graph, backend_arg)?;
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(cmd_infer(&ctx, InferOpts {
@@ -1341,6 +1418,10 @@ fn main() -> Result<()> {
                 num_trials,
                 min_community_size,
                 max_cluster_size,
+                teleportation_rate,
+                hub_exclusion,
+                hub_min_degree,
+                hub_percentile,
                 edge_weight_overrides: edge_weights,
                 json: cli.json,
             }))
@@ -1440,6 +1521,170 @@ fn cmd_read_ctx(ctx: &GraphContext, layer: LayerFilter, json: bool) -> Result<()
     Ok(())
 }
 
+/// `gid loop <action>` — read the recursion stack (ISS-069).
+///
+/// Read-only throughout. Advancing the loop needs a decomposer, an executor
+/// and a verifier — all of which need a model — so it belongs to the agent
+/// side, not to a CLI a human types into. What a human wants here is to see
+/// what the machine is about to do, and these commands answer that.
+fn cmd_loop(ctx: &GraphContext, action: LoopAction, json: bool) -> Result<()> {
+    use gid_core::loop_engine::{load_frames, next_step, validate_tree, Step};
+
+    let graph = ctx.load()?;
+
+    match action {
+        LoopAction::Tree { all } => {
+            let frames = load_frames(&graph);
+            if frames.is_empty() {
+                if json {
+                    println!("{}", serde_json::json!({ "frames": [] }));
+                } else {
+                    println!("No loop frames in this graph.");
+                }
+                return Ok(());
+            }
+
+            // Sort by depth then id so the output is stable and reads
+            // top-down; an unstable order makes diffs between runs useless.
+            let mut rows: Vec<_> = frames.iter().collect();
+            rows.sort_by(|a, b| a.1.depth.cmp(&b.1.depth).then(a.0.cmp(b.0)));
+
+            if json {
+                let out: Vec<_> = rows
+                    .iter()
+                    .filter(|(_, f)| all || !f.provisional)
+                    .map(|(id, f)| {
+                        serde_json::json!({
+                            "id": id,
+                            "goal": f.goal,
+                            "depth": f.depth,
+                            "parent": f.parent,
+                            "status": graph.get_node(id).map(|n| format!("{:?}", n.status)),
+                            "leaf": f.is_leaf(),
+                            "executable": f.is_executable(),
+                            "provisional": f.provisional,
+                            "dismissed_reason": f.dismissed_reason,
+                            "non_goals": f.non_goals,
+                        })
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&out)?);
+                return Ok(());
+            }
+
+            for (id, f) in rows {
+                if f.provisional && !all {
+                    continue;
+                }
+                let indent = "  ".repeat(f.depth as usize);
+                let status = graph
+                    .get_node(id)
+                    .map(|n| format!("{:?}", n.status))
+                    .unwrap_or_else(|| "?".to_string());
+
+                let tag = if let Some(reason) = &f.dismissed_reason {
+                    format!(" [dropped: {reason}]")
+                } else if f.provisional {
+                    " [provisional — not executable]".to_string()
+                } else if f.is_leaf() {
+                    " [leaf]".to_string()
+                } else {
+                    String::new()
+                };
+
+                println!("{indent}{id}  {}  ({status}){tag}", f.goal);
+                if !f.non_goals.is_empty() {
+                    println!("{indent}    not: {}", f.non_goals.join("; "));
+                }
+            }
+        }
+
+        LoopAction::Next => {
+            let step = next_step(&graph);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&describe_step(&step))?);
+                return Ok(());
+            }
+            match step {
+                Step::Done => println!("Done — nothing left to do."),
+                Step::Execute { node_id } => println!("Execute: {node_id}"),
+                Step::Decompose { node_id } => println!("Decompose: {node_id}"),
+                Step::Recompose { node_id } => {
+                    println!("Recompose: {node_id} (children finished; check the goal holds)")
+                }
+                Step::SettleProvisional {
+                    parent_id,
+                    node_ids,
+                } => println!(
+                    "Settle provisional under {parent_id}: {}",
+                    node_ids.join(", ")
+                ),
+                Step::AskHuman { node_id, reason } => {
+                    println!("Needs a human: {node_id} ({reason:?})")
+                }
+                Step::Stuck { report } => print!("{}", report.render()),
+            }
+        }
+
+        LoopAction::Check => {
+            let errors = validate_tree(&graph);
+            if json {
+                let out: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
+                println!(
+                    "{}",
+                    serde_json::json!({ "ok": errors.is_empty(), "errors": out })
+                );
+                return Ok(());
+            }
+            if errors.is_empty() {
+                println!("Frame tree is sound.");
+            } else {
+                println!("{} problem(s):", errors.len());
+                for e in &errors {
+                    println!("  {e}");
+                }
+                // A damaged tree is not a CLI failure — the command did its
+                // job by finding the damage.
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// JSON shape for a scheduler decision.
+fn describe_step(step: &gid_core::loop_engine::Step) -> serde_json::Value {
+    use gid_core::loop_engine::Step;
+    match step {
+        Step::Done => serde_json::json!({ "step": "done" }),
+        Step::Execute { node_id } => serde_json::json!({ "step": "execute", "node": node_id }),
+        Step::Decompose { node_id } => serde_json::json!({ "step": "decompose", "node": node_id }),
+        Step::Recompose { node_id } => serde_json::json!({ "step": "recompose", "node": node_id }),
+        Step::SettleProvisional {
+            parent_id,
+            node_ids,
+        } => serde_json::json!({
+            "step": "settle_provisional",
+            "parent": parent_id,
+            "nodes": node_ids,
+        }),
+        Step::AskHuman { node_id, reason } => serde_json::json!({
+            "step": "ask_human",
+            "node": node_id,
+            "reason": format!("{reason:?}"),
+        }),
+        Step::Stuck { report } => serde_json::json!({
+            "step": "stuck",
+            "blocked": report.blocked.iter().map(|b| serde_json::json!({
+                "node": b.node_id,
+                "goal": b.goal,
+                "reason": b.reason,
+            })).collect::<Vec<_>>(),
+            "awaiting_human": report.awaiting_human,
+        }),
+    }
+}
+
 fn cmd_validate_ctx(ctx: &GraphContext, check_drift: bool, json: bool) -> Result<()> {
     let graph = ctx.load()?;
     let validator = Validator::new(&graph);
@@ -1492,7 +1737,12 @@ fn cmd_validate_ctx(ctx: &GraphContext, check_drift: bool, json: bool) -> Result
             "issues": result.issue_count(),
             "orphan_nodes": result.orphan_nodes,
             "missing_refs": result.missing_refs.iter().map(|r| {
-                serde_json::json!({"from": r.edge_from, "to": r.edge_to, "missing": r.missing_node})
+                serde_json::json!({
+                    "from": r.edge_from,
+                    "to": r.edge_to,
+                    "missing": r.missing_node,
+                    "case_matches": r.case_matches,
+                })
             }).collect::<Vec<_>>(),
             "cycles": result.cycles,
             "duplicate_nodes": result.duplicate_nodes,
@@ -1702,7 +1952,7 @@ fn cmd_repair_ctx(
     if !opts.any() {
         anyhow::bail!(
             "No repair categories selected. Use --all or one of --orphan-edges, \
-             --orphan-nodes, --duplicate-nodes, --duplicate-edges, --self-edges."
+             --orphan-nodes, --duplicate-nodes, --duplicate-edges, --self-edges, --case-mismatch."
         );
     }
 
@@ -1731,6 +1981,8 @@ fn cmd_repair_ctx(
                     "duplicate_edges": plan.duplicate_edges,
                     "self_edges": plan.self_edges,
                     "skipped_unsafe_orphan_nodes": plan.skipped_unsafe_orphan_nodes,
+                    "case_mismatch_edges": plan.case_mismatch_edges,
+                    "ambiguous_case_edges": plan.ambiguous_case_edges,
                     "total_changes": plan.total_changes(),
                 },
             }));
@@ -1757,6 +2009,8 @@ fn cmd_repair_ctx(
                 "duplicate_nodes_merged": report.duplicate_nodes_merged,
                 "duplicate_edges_removed": report.duplicate_edges_removed,
                 "self_edges_removed": report.self_edges_removed,
+                "case_mismatch_rewritten": report.case_mismatch_rewritten,
+                "case_mismatch_merged": report.case_mismatch_merged,
                 "total": report.total(),
             },
         }));
@@ -2528,11 +2782,25 @@ fn cmd_context_ctx(
 // Original Commands (updated for --json)
 // ═══════════════════════════════════════════════════════════════════════════════
 
-fn cmd_init(name: Option<String>, desc: Option<String>, json: bool) -> Result<()> {
-    let path = PathBuf::from(".gid/graph.yml");
-    if path.exists() {
-        bail!("Graph file already exists: {}", path.display());
+fn cmd_init(name: Option<String>, desc: Option<String>, backend_arg: Option<String>, json: bool) -> Result<()> {
+    let gid_dir = PathBuf::from(".gid");
+    // Either file means this project already has a graph; creating the other
+    // one would leave two competing graphs (auto-detect prefers graph.db).
+    for existing in ["graph.db", "graph.yml"] {
+        let p = gid_dir.join(existing);
+        if p.exists() {
+            bail!("Graph file already exists: {}", p.display());
+        }
     }
+    // sqlite is canonical; yaml only on explicit request.
+    let backend = match backend_arg {
+        Some(ref s) => s.parse::<StorageBackend>().map_err(|e| anyhow::anyhow!("{}", e))?,
+        None => StorageBackend::Sqlite,
+    };
+    let path = match backend {
+        StorageBackend::Sqlite => gid_dir.join("graph.db"),
+        StorageBackend::Yaml => gid_dir.join("graph.yml"),
+    };
 
     let project_name = name.unwrap_or_else(|| {
         std::env::current_dir()
@@ -2550,7 +2818,9 @@ fn cmd_init(name: Option<String>, desc: Option<String>, json: bool) -> Result<()
         edges: Vec::new(),
     };
 
-    save_graph(&graph, &path)?;
+    std::fs::create_dir_all(&gid_dir)?;
+    gid_core::storage::save_graph_auto(&graph, &gid_dir, Some(backend))
+        .map_err(|e| anyhow::anyhow!("{}", e))?;
     
     if json {
         println!("{}", serde_json::json!({
@@ -2865,21 +3135,32 @@ fn cmd_extract(opts: ExtractOpts<'_>) -> Result<()> {
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| PathBuf::from(".gid"))
     } else {
-        // Walk up from extract dir to find existing .gid/
-        find_graph_file_walk_up(&dir)
-            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-            // Then try walking up from cwd
-            .or_else(|| {
-                std::env::current_dir().ok()
-                    .and_then(|cwd| find_graph_file_walk_up(&cwd))
-                    .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-            })
-            // Fall back to cwd/.gid/
-            .unwrap_or_else(|| {
-                std::env::current_dir()
-                    .unwrap_or_else(|_| PathBuf::from("."))
-                    .join(".gid")
-            })
+        // ISS-091: only a graph that belongs to this extract — the dir's own
+        // .gid, or the cwd's (`cd proj && gid extract src`). A graph found
+        // further up belongs to some enclosing workspace: ~//clawd
+        // has a .gid, and 14 sub-projects without one had their code written
+        // into it. Refuse that instead of guessing.
+        let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let abs = canon(&dir);
+        let cwd = std::env::current_dir().map(|c| canon(&c)).unwrap_or_else(|_| abs.clone());
+        // A project's own .gid/ is its graph home even before a graph file exists.
+        let own = if abs.join(".gid").is_dir() { Some(abs.join(".gid")) } else if abs.starts_with(&cwd) && cwd.join(".gid").is_dir() { Some(cwd.join(".gid")) } else { None };
+        match own.or_else(|| find_graph_file_walk_up(&abs).and_then(|p| p.parent().map(|d| d.to_path_buf()))) {
+            Some(gid) => {
+                let root = gid.parent().map(|r| canon(r)).unwrap_or_default();
+                if root == abs || root == cwd {
+                    gid
+                } else {
+                    anyhow::bail!(
+                        "the nearest graph is {} — it belongs to {}, not to {}.\n\
+                         Pass --graph {}/.gid/graph.db (or run `gid init` there) to give this project its own graph,\n\
+                         or run from {} to extract into that graph on purpose.",
+                        gid.display(), root.display(), abs.display(), abs.display(), root.display())
+                }
+            }
+            None if abs.starts_with(&cwd) => cwd.join(".gid"),
+            None => abs.join(".gid"),
+        }
     };
     let meta_path = gid_dir.join("extract-meta.json");
 
@@ -2953,9 +3234,16 @@ fn cmd_extract(opts: ExtractOpts<'_>) -> Result<()> {
                 if !json_flag {
                     eprintln!("LSP refinement failed: {}, using tree-sitter edges only", e);
                 }
+                code_graph.provenance = gid_core::CallGraphProvenance::tree_sitter_only(
+                    &code_graph,
+                    &format!("LSP refinement failed: {e}"),
+                );
             }
         }
+    } else {
+        code_graph.provenance = gid_core::CallGraphProvenance::tree_sitter_only(&code_graph, "--no-lsp");
     }
+    let provenance = code_graph.provenance.clone();
     
     // Convert CodeGraph to graph nodes/edges
     let (code_nodes, code_edges) = codegraph_to_graph_nodes(&code_graph, &dir);
@@ -2971,6 +3259,19 @@ fn cmd_extract(opts: ExtractOpts<'_>) -> Result<()> {
     // Save graph via resolved backend
     save_graph_auto(&graph, &gid_dir, Some(backend))
         .map_err(|e| anyhow::anyhow!("{}", e))?;
+    // Record how exact the call edges are, next to them (ISS-095).
+    if backend == StorageBackend::Sqlite {
+        gid_core::storage::save_call_graph_provenance(&gid_dir.join("graph.db"), &provenance)
+            .map_err(|e| anyhow::anyhow!("save call-graph provenance: {}", e))?;
+    }
+    let unrefined = provenance.unrefined();
+    if !json_flag && !unrefined.is_empty() {
+        eprintln!("⚠️  Call graph NOT exact — not LSP-refined for:");
+        for (lang, why) in &unrefined {
+            eprintln!("   • {lang}: {why}");
+        }
+        eprintln!("   code-impact and friends will report Risk: unknown until a language server refines them.");
+    }
 
     if !json_flag {
         let project_count = graph.project_nodes().len();
@@ -3270,9 +3571,10 @@ fn cmd_history_list(ctx: &GraphContext, json: bool) -> Result<()> {
 }
 
 fn cmd_history_save(ctx: &GraphContext, message: Option<&str>, json: bool) -> Result<()> {
-    let graph = load_graph(&ctx.graph_yml)?;
+    // Snapshot the graph the selected backend serves (ISS-097), with the
+    // backend state that describes it, e.g. call-graph provenance (ISS-098).
     let mgr = HistoryManager::new(&ctx.gid_dir);
-    let filename = mgr.save_snapshot(&graph, message)?;
+    let filename = mgr.save_current(&ctx.gid_dir, Some(ctx.backend), message)?;
     
     if json {
         println!("{}", serde_json::json!({"success": true, "filename": filename}));
@@ -3294,7 +3596,7 @@ fn cmd_history_diff(ctx: &GraphContext, version: &str, version2: Option<&str>, j
         d
     } else {
         // Diff historical version against current graph
-        let current = load_graph(&ctx.graph_yml)?;
+        let current = ctx.load()?;
         let d = mgr.diff_against(version, &current)?;
         if !json {
             println!("\n📊 Comparing {} → current\n", version);
@@ -4105,17 +4407,10 @@ fn resolve_dir(dir: &PathBuf) -> Result<PathBuf> {
 /// a CodeGraph from them (O(n) in-memory conversion, no disk parsing). When graph.yml is
 /// missing or has no code nodes, we fall back to the expensive `extract_from_dir()`.
 fn load_code_graph(dir: &std::path::Path) -> CodeGraph {
-    // Try loading from graph.yml first
-    let graph_path = dir.join(".gid/graph.yml");
-    if graph_path.exists() {
-        if let Ok(graph) = gid_core::parser::load_graph(&graph_path) {
-            if !graph.code_nodes().is_empty() {
-                return graph_to_codegraph(&graph);
-            }
-        }
-    }
-    // Fallback: extract from source
-    CodeGraph::extract_from_dir(dir)
+    // graph.db, then graph.yml, then extract with LSP — and say how exact the
+    // call edges are (ISS-095). This used to read graph.yml only and
+    // re-extract without LSP, so the graph `gid extract` refined was unused.
+    gid_core::unify::load_code_graph_for(dir)
 }
 
 fn cmd_code_search(dir: &PathBuf, keywords_str: &str, format_llm: Option<usize>, json: bool) -> Result<()> {
@@ -4277,6 +4572,24 @@ fn cmd_code_complexity(dir: &PathBuf, nodes_str: &str, json: bool) -> Result<()>
     Ok(())
 }
 
+fn cmd_value_flow(dir: &PathBuf, diff: &PathBuf, depth: usize, json: bool) -> Result<()> {
+    let dir = resolve_dir(dir)?;
+    let text = if diff.as_os_str() == "-" {
+        let mut s = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut s)?;
+        s
+    } else {
+        std::fs::read_to_string(diff).with_context(|| format!("reading diff {}", diff.display()))?
+    };
+    let report = gid_core::code_graph::value_flow::analyze(&dir, &text, depth);
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print!("{}", gid_core::code_graph::value_flow::format_report(&report));
+    }
+    Ok(())
+}
+
 fn cmd_code_impact(dir: &PathBuf, files_str: &str, relation: Option<&str>, min_confidence: f64, json: bool) -> Result<()> {
     let dir = resolve_dir(dir)?;
     let code_graph = load_code_graph(&dir);
@@ -4288,6 +4601,12 @@ fn cmd_code_impact(dir: &PathBuf, files_str: &str, relation: Option<&str>, min_c
     graph.nodes = code_nodes;
     graph.edges = code_edges;
 
+    // Paths as the user wrote them → paths as the graph names them. An
+    // unmatched path is an error, never "0 affected, Risk: low" (ISS-093).
+    let cwd = std::env::current_dir()?;
+    let resolved = gid_core::resolve_changed_files(&files, &graph, &dir, &cwd).map_err(|e| anyhow::anyhow!(e))?;
+    let files = resolved.resolved;
+
     let rels: Option<Vec<&str>> = relation.map(|r| r.split(',').map(|s| s.trim()).collect());
     let analysis = gid_core::analyze_impact_with_filters(
         &files,
@@ -4295,17 +4614,27 @@ fn cmd_code_impact(dir: &PathBuf, files_str: &str, relation: Option<&str>, min_c
         rels.as_deref(),
         Some(min_confidence),
     );
+    let analysis = gid_core::apply_coverage(analysis, &code_graph.provenance);
     let formatted = format_impact_for_llm(&analysis);
 
     if json {
         println!("{}", serde_json::json!({
             "files_changed": files,
+            "matched_nodes": resolved.matched_nodes,
             "relation_filter": relation,
             "risk_level": format!("{:?}", analysis.risk_level),
             "affected_source": analysis.affected_source.len(),
             "affected_tests": analysis.affected_tests.len(),
             "min_confidence": min_confidence,
             "hidden_low_confidence": analysis.hidden_low_confidence,
+            "call_graph_exact": analysis.coverage == gid_core::Coverage::Exact,
+            "unrefined_languages": match &analysis.coverage {
+                gid_core::Coverage::Exact => serde_json::json!([]),
+                gid_core::Coverage::Partial { unrefined } => serde_json::json!(unrefined
+                    .iter()
+                    .map(|(l, r)| serde_json::json!({"language": l, "reason": r}))
+                    .collect::<Vec<_>>()),
+            },
             "formatted": formatted,
         }));
     } else {
@@ -5141,6 +5470,10 @@ struct InferOpts<'a> {
     num_trials: Option<u32>,
     min_community_size: Option<usize>,
     max_cluster_size: Option<usize>,
+    teleportation_rate: Option<f64>,
+    hub_exclusion: Option<f64>,
+    hub_min_degree: Option<usize>,
+    hub_percentile: Option<f64>,
     edge_weight_overrides: Vec<String>,
     json: bool,
 }
@@ -5162,6 +5495,10 @@ async fn cmd_infer(
         num_trials,
         min_community_size,
         max_cluster_size,
+        teleportation_rate,
+        hub_exclusion,
+        hub_min_degree,
+        hub_percentile,
         edge_weight_overrides,
         json,
     } = opts;
@@ -5198,6 +5535,18 @@ async fn cmd_infer(
     }
     if let Some(n) = max_cluster_size {
         cluster_config.max_cluster_size = Some(n);
+    }
+    if let Some(r) = teleportation_rate {
+        cluster_config.teleportation_rate = r;
+    }
+    if let Some(t) = hub_exclusion {
+        cluster_config.hub_exclusion_threshold = t;
+    }
+    if let Some(d) = hub_min_degree {
+        cluster_config.hub_min_degree = d;
+    }
+    if let Some(p) = hub_percentile {
+        cluster_config.hub_percentile = Some(p);
     }
 
     // Parse --edge-weight RELATION=WEIGHT overrides (ISS-049).
