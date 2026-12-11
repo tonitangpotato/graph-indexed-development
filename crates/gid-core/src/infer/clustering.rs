@@ -191,7 +191,7 @@ impl Default for ClusterConfig {
 // ── Result types ───────────────────────────────────────────────────────────
 
 /// A raw cluster before it is mapped to graph components.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RawCluster {
     /// Cluster identifier.
     pub id: usize,
@@ -206,7 +206,7 @@ pub struct RawCluster {
 }
 
 /// Summary metrics from a clustering run.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct ClusterMetrics {
     /// Map equation codelength (lower is better).
     pub codelength: f64,
@@ -229,7 +229,7 @@ pub struct ClusterMetrics {
 }
 
 /// The output of clustering: new component nodes, membership edges, and metrics.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ClusterResult {
     /// Component nodes inferred by clustering.
     pub nodes: Vec<Node>,

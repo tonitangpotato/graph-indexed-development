@@ -553,6 +553,17 @@ fn put_node_on<C: std::ops::Deref<Target = Connection>>(
     conn: &C,
     node: &Node,
 ) -> Result<(), StorageError> {
+    // Secrets never reach the file (DESIGN-abstract-layer §3.3): an authored
+    // node carrying a key-shaped string is written with it redacted.
+    let mut clean;
+    let node = {
+        clean = node.clone();
+        let hits = crate::storage::gitint::redact_node(&mut clean);
+        if hits.is_empty() { node } else {
+            crate::storage::gitint::report(&hits);
+            &clean
+        }
+    };
     // Upsert, NOT `INSERT OR REPLACE`: REPLACE is delete+insert, and with
     // foreign_keys=ON the delete cascades to this node's edges, tags,
     // metadata and knowledge. Callers that write one node (incremental
@@ -694,6 +705,10 @@ fn set_metadata_on<C: std::ops::Deref<Target = Connection>>(
     node_id: &str,
     metadata: &HashMap<String, Value>,
 ) -> Result<(), StorageError> {
+    let mut clean = metadata.clone();
+    let hits = crate::storage::gitint::redact_metadata(node_id, &mut clean);
+    crate::storage::gitint::report(&hits);
+    let metadata = if hits.is_empty() { metadata } else { &clean };
     conn.execute(
         "DELETE FROM node_metadata WHERE node_id = ?",
         params![node_id],

@@ -241,21 +241,25 @@ fn resolve_dependency_interfaces(graph: &Graph, task_info: &TaskInfo) -> Vec<Str
     interfaces
 }
 
-/// Extract project-level guards from graph metadata.
+/// Project-level guards for a task's context.
 ///
-/// Guards are stored in any node's `metadata.guards` as an array of strings.
-/// Convention: the first node with guards (typically a root/project node).
+/// Abstract-layer `guard:` nodes (DESIGN-abstract-layer §2) first, as
+/// "text — why"; then the older convention (`metadata.guards`, an array of
+/// strings on the first node that has one) for graphs not migrated yet.
+/// Duplicates by text are dropped.
 fn extract_guards(graph: &Graph) -> Vec<String> {
+    let mut out: Vec<String> = crate::abstract_layer::read(graph).guards.iter()
+        .map(|g| if g.why.is_empty() { g.text.clone() } else { format!("{} — {}", g.text, g.why) })
+        .collect();
     for node in &graph.nodes {
-        if let Some(guards_val) = node.metadata.get("guards") {
-            if let Some(arr) = guards_val.as_array() {
-                return arr.iter()
-                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                    .collect();
+        if let Some(arr) = node.metadata.get("guards").and_then(|v| v.as_array()) {
+            for s in arr.iter().filter_map(|v| v.as_str()) {
+                if !out.iter().any(|o| o == s || o.starts_with(&format!("{s} — "))) { out.push(s.to_string()); }
             }
+            break;
         }
     }
-    Vec::new()
+    out
 }
 
 /// Extract TaskInfo from a graph Node.
@@ -1634,6 +1638,20 @@ mod tests {
         assert_eq!(ctx.guards.len(), 2);
         assert!(ctx.guards[0].contains("GUARD-1"));
         assert!(ctx.guards[1].contains("GUARD-2"));
+    }
+
+    #[test]
+    fn guards_from_abstract_layer_first_then_legacy_without_duplicates() {
+        let gid_root = setup_gid_dir();
+        let mut graph = Graph::new();
+        let gd = crate::abstract_layer::Guard { id: "guard:atomic".into(), text: "All file writes are atomic".into(), why: "crash safety".into(), ..Default::default() };
+        crate::abstract_layer::upsert(&mut graph, gd.to_node(), gd.edges());
+        let mut root = Node::new("project-root", "Project");
+        root.metadata.insert("guards".to_string(), serde_json::json!(["All file writes are atomic", "Auth tokens never logged"]));
+        graph.add_node(root);
+        graph.add_node(make_task("task-a", "Task A"));
+        let ctx = assemble_task_context(&graph, "task-a", gid_root.path()).unwrap();
+        assert_eq!(ctx.guards, vec!["All file writes are atomic — crash safety".to_string(), "Auth tokens never logged".to_string()]);
     }
 
     #[test]

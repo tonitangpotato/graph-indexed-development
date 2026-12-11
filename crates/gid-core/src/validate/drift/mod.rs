@@ -70,6 +70,17 @@ pub struct DriftFinding {
     /// Where the fix would land. `None` is only valid when `auto_fixable`
     /// is also `false`.
     pub fix_target: FixTarget,
+    /// The mechanical repair `--fix-drift` would apply (graph side only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix: Option<FixAction>,
+}
+
+/// A graph-side repair (§3.6). Frontmatter is never written by the engine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum FixAction {
+    SetStatus { node: String, status: String },
+    AddEdge { from: String, to: String, relation: String },
 }
 
 /// Drift category. Layer A variants (`MissingNode`, `DanglingDocPointer`,
@@ -202,6 +213,17 @@ pub fn check_drift(
     project_root: &Path,
     config: &DriftConfig,
 ) -> DriftReport {
+    check_drift_with_ledgers(graph, store, project_root, config, &[])
+}
+
+/// [`check_drift`] plus Layer B against the project's configured ledgers.
+pub fn check_drift_with_ledgers(
+    graph: &Graph,
+    store: &ArtifactStore,
+    project_root: &Path,
+    config: &DriftConfig,
+    ledgers: &[crate::config::LedgerConfig],
+) -> DriftReport {
     let mut report = DriftReport {
         findings: Vec::new(),
         summary: DriftSummary::default(),
@@ -238,6 +260,12 @@ pub fn check_drift(
     }
     if toggles.a3_status_mismatch {
         check_a3_status_mismatch(&artifacts, &path_to_node, &ignore, &mut report.findings);
+    }
+    if toggles.a4_relations {
+        check_a4_relations(graph, &artifacts, &path_to_node, &ignore, &mut report.findings);
+    }
+    if toggles.b_ledgers && !ledgers.is_empty() {
+        check_b_ledgers(ledgers, &artifacts, project_root, &ignore, &mut report.findings);
     }
 
     // Filter by severity.
@@ -321,6 +349,7 @@ fn check_a1_orphan_artifacts(
             ),
             auto_fixable: false, // node-creation needs human-supplied title/kind
             fix_target: FixTarget::Graph,
+            fix: None,
         });
     }
 }
@@ -377,6 +406,7 @@ fn check_a2_orphan_nodes(
             ),
             auto_fixable: false, // creating a stub artifact needs human content
             fix_target: FixTarget::Artifact,
+            fix: None,
         });
     }
 }
@@ -422,6 +452,7 @@ fn check_a3_status_mismatch(
                     ),
                     auto_fixable: false,
                     fix_target: FixTarget::Artifact,
+                    fix: None,
                 });
                 continue;
             }
@@ -442,9 +473,174 @@ fn check_a3_status_mismatch(
                 "decide which is authoritative; either run `gid update --status {} {}` or edit `{}` frontmatter",
                 node.id, parsed_fm, path_str
             ),
-            auto_fixable: true, // both sides representable, but we don't know which wins
+            auto_fixable: true, // default --prefer artifact: the graph takes the frontmatter status
             fix_target: FixTarget::Graph,
+            fix: Some(FixAction::SetStatus { node: node.id.clone(), status: parsed_fm.to_string() }),
         });
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// A.4 — frontmatter relations vs graph edges (design §3.3)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Frontmatter relation fields that map 1:1 onto edge relations.
+pub const RELATION_FIELDS: [&str; 5] = ["depends_on", "blocks", "relates_to", "resolved_by", "superseded_by"];
+
+fn check_a4_relations(
+    graph: &Graph,
+    artifacts: &[crate::artifact::Artifact],
+    path_to_node: &HashMap<String, &crate::graph::Node>,
+    ignore: &HashSet<&str>,
+    out: &mut Vec<DriftFinding>,
+) {
+    for a in artifacts {
+        let Some(node) = path_to_node.get(a.id.as_str()).copied() else { continue };
+        if ignore.contains(node.id.as_str()) { continue; }
+        let edges = graph.edges_from(&node.id);
+        for rel in RELATION_FIELDS {
+            let declared: Vec<String> = a.metadata.get(rel).map(|v| v.as_list()).unwrap_or_default()
+                .into_iter().map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect();
+            for t in &declared {
+                if *t == node.id {
+                    out.push(DriftFinding {
+                        category: DriftCategory::MissingEdge, severity: Severity::Info,
+                        node_id: Some(node.id.clone()), artifact_path: Some(PathBuf::from(a.id.as_str())),
+                        message: format!("`{}` lists itself under `{rel}`", node.id),
+                        suggested_fix: format!("remove `{}` from `{rel}` in `{}`", t, a.id.as_str()),
+                        auto_fixable: false, fix_target: FixTarget::Artifact, fix: None,
+                    });
+                    continue;
+                }
+                // Cross-project (`engram:ISS-022`): the target is not in this
+                // graph; an edge to it would dangle. Not drift (§3.3 edge cases).
+                if t.contains(':') { continue; }
+                if edges.iter().any(|e| e.relation == rel && e.to == *t) { continue; }
+                let target_known = graph.get_node(t).is_some();
+                out.push(DriftFinding {
+                    category: DriftCategory::MissingEdge, severity: Severity::Warn,
+                    node_id: Some(node.id.clone()), artifact_path: Some(PathBuf::from(a.id.as_str())),
+                    message: format!("`{}` frontmatter says `{rel}: {t}` but the graph has no such edge", node.id),
+                    suggested_fix: if target_known { format!("add edge {} --{rel}--> {t}", node.id) }
+                                   else { format!("{t} is not in the graph; add it first, or fix the reference in `{}`", a.id.as_str()) },
+                    auto_fixable: target_known,
+                    fix_target: if target_known { FixTarget::Graph } else { FixTarget::None },
+                    fix: target_known.then(|| FixAction::AddEdge { from: node.id.clone(), to: t.clone(), relation: rel.to_string() }),
+                });
+            }
+            for e in edges.iter().filter(|e| e.relation == rel) {
+                if declared.iter().any(|t| *t == e.to) { continue; }
+                out.push(DriftFinding {
+                    category: DriftCategory::MissingEdge, severity: Severity::Warn,
+                    node_id: Some(node.id.clone()), artifact_path: Some(PathBuf::from(a.id.as_str())),
+                    message: format!("graph has {} --{rel}--> {} but `{}` frontmatter does not list it", node.id, e.to, a.id.as_str()),
+                    suggested_fix: format!("add `{rel}: [{}]` to `{}` (gid_artifact_relate)", e.to, a.id.as_str()),
+                    auto_fixable: false, fix_target: FixTarget::Artifact, fix: None,
+                });
+            }
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// B — ledger consistency (design §3.4)
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn kind_matches(trigger_kind: &str, artifact_kind: &str) -> bool {
+    match trigger_kind {
+        "feature" => artifact_kind.starts_with("feature"),
+        k => artifact_kind == k,
+    }
+}
+
+fn check_b_ledgers(
+    ledgers: &[crate::config::LedgerConfig],
+    artifacts: &[crate::artifact::Artifact],
+    project_root: &Path,
+    ignore: &HashSet<&str>,
+    out: &mut Vec<DriftFinding>,
+) {
+    for l in ledgers {
+        let text = match std::fs::read_to_string(project_root.join(&l.path)) {
+            Ok(t) => t,
+            Err(_) => {
+                out.push(DriftFinding {
+                    category: DriftCategory::LedgerNotUpdated, severity: Severity::Error,
+                    node_id: None, artifact_path: None,
+                    message: format!("ledger `{}` ({}) is configured but the file is missing", l.id, l.path),
+                    suggested_fix: format!("create file {}", l.path),
+                    auto_fixable: false, fix_target: FixTarget::Ledger, fix: None,
+                });
+                continue;
+            }
+        };
+        let matches: Option<HashSet<String>> = l.pattern.as_deref().and_then(|p| regex::Regex::new(p).ok())
+            .map(|re| re.find_iter(&text).map(|m| m.as_str().to_string()).collect());
+        for tr in &l.triggers {
+            for a in artifacts.iter().filter(|a| kind_matches(&tr.artifact_kind, &a.kind)) {
+                let Some(id) = artifact_short_id(a.id.as_str()) else { continue };
+                if ignore.contains(id.as_str()) { continue; }
+                let status = a.metadata.get("status").and_then(|v| v.as_scalar()).unwrap_or("").trim().to_lowercase();
+                if !tr.when_status.iter().any(|w| w.eq_ignore_ascii_case(&status)) { continue; }
+                if !tr.when_labels_any.is_empty() {
+                    let labels = a.metadata.get("labels").map(|v| v.as_list()).unwrap_or_default();
+                    if !labels.iter().any(|x| tr.when_labels_any.iter().any(|w| w == x)) { continue; }
+                }
+                let want = tr.require_reference.replace("{id}", &id);
+                let found = match &matches { Some(m) => m.contains(&want), None => text.contains(&want) };
+                if found { continue; }
+                out.push(DriftFinding {
+                    category: DriftCategory::LedgerNotUpdated, severity: Severity::Warn,
+                    node_id: Some(id.clone()), artifact_path: Some(PathBuf::from(a.id.as_str())),
+                    message: format!("`{id}` is {status} but {} does not mention `{want}`", l.path),
+                    suggested_fix: format!("add reference '{want}' to {}", l.path),
+                    auto_fixable: false, fix_target: FixTarget::Ledger, fix: None,
+                });
+            }
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Fix engine (design §3.6) — graph side only, explicit opt-in
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// The repairs `--fix-drift` would make: auto-fixable, not error severity,
+/// with a graph action.
+pub fn planned_fixes(report: &DriftReport) -> Vec<FixAction> {
+    report.findings.iter()
+        .filter(|f| f.auto_fixable && f.severity != Severity::Error)
+        .filter_map(|f| f.fix.clone())
+        .collect()
+}
+
+/// Apply graph repairs; returns one line per change actually made.
+/// Idempotent: an action already true in the graph changes nothing.
+pub fn apply_fixes(graph: &mut Graph, fixes: &[FixAction]) -> Vec<String> {
+    let mut done = Vec::new();
+    for f in fixes {
+        match f {
+            FixAction::SetStatus { node, status } => {
+                let Ok(st) = status.parse::<NodeStatus>() else { continue };
+                if let Some(n) = graph.get_node_mut(node) {
+                    if n.status != st { n.status = st; done.push(format!("{node}: status → {status}")); }
+                }
+            }
+            FixAction::AddEdge { from, to, relation } => {
+                if graph.get_node(from).is_some() && graph.get_node(to).is_some()
+                    && graph.add_edge_dedup(crate::graph::Edge::new(from, to, relation)) {
+                    done.push(format!("{from} --{relation}--> {to}"));
+                }
+            }
+        }
+    }
+    done
+}
+
+pub fn render_fix(f: &FixAction) -> String {
+    match f {
+        FixAction::SetStatus { node, status } => format!("UPDATE node {node} SET status = {status}"),
+        FixAction::AddEdge { from, to, relation } => format!("INSERT edge {from} --{relation}--> {to}"),
     }
 }
 
@@ -574,6 +770,69 @@ mod tests {
         fs::write(dir.join("issue.md"), content).unwrap();
     }
 
+    fn write_issue_fm(root: &Path, id: &str, fm: &str) {
+        let dir = root.join(".gid").join("issues").join(id);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("issue.md"), format!("---\n{fm}---\n\nbody\n")).unwrap();
+    }
+
+    /// A.4: frontmatter relation without an edge → auto-fixable when the
+    /// target is in the graph; edge without frontmatter → warn, not fixable;
+    /// cross-project refs skipped; fix engine adds the edge, idempotently.
+    #[test]
+    fn a4_relations_and_fix_engine() {
+        let (tmp, mut graph, store) = fixture(vec![
+            make_issue_node("ISS-001", NodeStatus::Todo),
+            make_issue_node("ISS-002", NodeStatus::Todo),
+            make_issue_node("ISS-003", NodeStatus::Todo),
+        ]);
+        write_issue_fm(tmp.path(), "ISS-001", "status: todo\ndepends_on:\n- ISS-002\n- engram:ISS-022\n");
+        write_issue_fm(tmp.path(), "ISS-002", "status: todo\n");
+        write_issue_fm(tmp.path(), "ISS-003", "status: todo\n");
+        graph.add_edge(crate::graph::Edge::new("ISS-003", "ISS-002", "blocks"));
+        let report = check_drift(&graph, &store, tmp.path(), &DriftConfig::default());
+        let edges: Vec<_> = report.findings.iter().filter(|f| f.category == DriftCategory::MissingEdge).collect();
+        assert_eq!(edges.len(), 2, "{edges:?}");
+        let fixable = edges.iter().find(|f| f.auto_fixable).expect("graph side missing is fixable");
+        assert_eq!(fixable.fix, Some(FixAction::AddEdge { from: "ISS-001".into(), to: "ISS-002".into(), relation: "depends_on".into() }));
+        assert!(edges.iter().any(|f| !f.auto_fixable && f.message.contains("ISS-003 --blocks--> ISS-002")), "artifact side is for a person");
+        let plan = planned_fixes(&report);
+        assert_eq!(apply_fixes(&mut graph, &plan).len(), 1);
+        assert!(apply_fixes(&mut graph, &plan).is_empty(), "idempotent");
+        let after = check_drift(&graph, &store, tmp.path(), &DriftConfig::default());
+        assert!(planned_fixes(&after).is_empty());
+    }
+
+    /// A.3 status drift is repaired graph-side to the artifact's status.
+    #[test]
+    fn a3_status_fix_sets_graph_status() {
+        let (tmp, mut graph, store) = fixture(vec![make_issue_node("ISS-001", NodeStatus::Todo)]);
+        write_issue(tmp.path(), "ISS-001", Some("closed"), "body");
+        let plan = planned_fixes(&check_drift(&graph, &store, tmp.path(), &DriftConfig::default()));
+        assert_eq!(plan, vec![FixAction::SetStatus { node: "ISS-001".into(), status: "done".into() }]);
+        apply_fixes(&mut graph, &plan);
+        assert_eq!(graph.get_node("ISS-001").unwrap().status, NodeStatus::Done);
+    }
+
+    /// Layer B: a closed issue missing from the ledger → warn; present → clean;
+    /// ledger file missing → one error.
+    #[test]
+    fn b_ledger_references() {
+        use crate::config::{LedgerConfig, LedgerTrigger};
+        let (tmp, graph, store) = fixture(vec![make_issue_node("ISS-001", NodeStatus::Done), make_issue_node("ISS-002", NodeStatus::Done)]);
+        write_issue(tmp.path(), "ISS-001", Some("closed"), "x");
+        write_issue(tmp.path(), "ISS-002", Some("closed"), "x");
+        fs::write(tmp.path().join("CHANGELOG.md"), "- fixed [ISS-001]\n").unwrap();
+        let l = |path: &str| LedgerConfig { id: "changelog".into(), path: path.into(), pattern: Some(r"\[ISS-\d+\]".into()),
+            triggers: vec![LedgerTrigger { artifact_kind: "issue".into(), when_status: vec!["closed".into()], when_labels_any: vec![], require_reference: "[{id}]".into() }] };
+        let r = check_drift_with_ledgers(&graph, &store, tmp.path(), &DriftConfig::default(), &[l("CHANGELOG.md")]);
+        let led: Vec<_> = r.findings.iter().filter(|f| f.category == DriftCategory::LedgerNotUpdated).collect();
+        assert_eq!(led.len(), 1, "{led:?}");
+        assert_eq!(led[0].node_id.as_deref(), Some("ISS-002"));
+        let r = check_drift_with_ledgers(&graph, &store, tmp.path(), &DriftConfig::default(), &[l("RELEASES.md")]);
+        assert!(r.findings.iter().any(|f| f.category == DriftCategory::LedgerNotUpdated && f.severity == Severity::Error));
+    }
+
     #[test]
     fn empty_project_zero_findings() {
         let (tmp, graph, store) = fixture(vec![]);
@@ -688,6 +947,7 @@ mod tests {
             a1_orphan_artifacts: true,
             a2_orphan_nodes: true,
             a3_status_mismatch: false,
+            ..CheckToggles::default()
         };
         let report = check_drift(&graph, &store, tmp.path(), &cfg);
         assert!(

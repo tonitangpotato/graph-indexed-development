@@ -6,7 +6,7 @@
 
 **Rust core library for Graph Indexed Development** — graph-based project management and code intelligence.
 
-This is the source of truth for all GID logic. Used by [gid-cli](../gid-cli), [RustClaw](https://github.com/<project>/rustclaw), and [swebench-agent](https://github.com/<project>/swebench-agent).
+This is the source of truth for all GID logic. Used by [gid-cli](../gid-cli), [RustClaw](https://github.com/tonitangpotato/rustclaw), and [swebench-agent](https://github.com/tonitangpotato/swebench-agent).
 
 ---
 
@@ -20,7 +20,7 @@ gid-core = "0.1"
 Or from git:
 ```toml
 [dependencies]
-gid-core = { git = "https://github.com/<project>/graph-indexed-development" }
+gid-core = { git = "https://github.com/tonitangpotato/graph-indexed-development" }
 ```
 
 ---
@@ -195,8 +195,8 @@ pub enum EdgeRelation { Imports, Calls, Contains, Inherits }
 ## Who Uses This
 
 - **[gid-cli](../gid-cli)** — Command-line interface for GID
-- **[RustClaw](https://github.com/<project>/rustclaw)** — Agent harness
-- **[swebench-agent](https://github.com/<project>/swebench-agent)** — SWE-bench agent
+- **[RustClaw](https://github.com/tonitangpotato/rustclaw)** — Agent harness
+- **[swebench-agent](https://github.com/tonitangpotato/swebench-agent)** — SWE-bench agent
 
 ---
 
@@ -214,4 +214,4 @@ pub enum EdgeRelation { Imports, Calls, Contains, Inherits }
 
 ## Contact
 
-Questions, team setups, custom work: <project>@gmail.com · GitHub [@<project>](https://github.com/<project>)
+Questions, team setups, custom work: tonitangpotato@gmail.com · GitHub [@tonitangpotato](https://github.com/tonitangpotato)

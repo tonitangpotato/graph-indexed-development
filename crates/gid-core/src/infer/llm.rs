@@ -55,6 +55,14 @@ impl CliLlm {
     }
 }
 
+fn which_claude() -> Option<std::path::PathBuf> {
+    if let Some(paths) = std::env::var_os("PATH") {
+        for d in std::env::split_paths(&paths) { let p = d.join("claude"); if p.is_file() { return Some(p); } }
+    }
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from)?;
+    [home.join(".local/bin/claude"), home.join(".npm-global/bin/claude")].into_iter().find(|p| p.is_file())
+}
+
 #[async_trait::async_trait]
 impl SimpleLlm for CliLlm {
     async fn complete(&self, prompt: &str) -> Result<String> {
@@ -64,7 +72,12 @@ impl SimpleLlm for CliLlm {
             "CliLlm: calling claude CLI"
         );
 
-        let output = tokio::process::Command::new("claude")
+        // PATH under launchd/sandboxes may lack ~/.local/bin, where the
+        // installer puts `claude`; try the bare name, then that path.
+        let bin = std::env::var_os("CLAUDE_BIN").map(std::path::PathBuf::from)
+            .or_else(|| which_claude())
+            .unwrap_or_else(|| std::path::PathBuf::from("claude"));
+        let output = tokio::process::Command::new(bin)
             .arg("-p")
             .arg(prompt)
             .arg("--model")

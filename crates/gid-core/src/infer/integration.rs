@@ -47,7 +47,7 @@ pub struct MergeStats {
 // ── InferResult ────────────────────────────────────────────────────────────
 
 /// Combined output of the clustering + labeling pipeline, ready to merge.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct InferResult {
     /// Component nodes (from clustering, optionally relabeled by LLM).
     pub component_nodes: Vec<Node>,

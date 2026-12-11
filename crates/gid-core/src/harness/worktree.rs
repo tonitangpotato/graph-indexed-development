@@ -276,12 +276,16 @@ mod tests {
             .unwrap();
 
         // Need at least one commit for worktree list to work
-        tokio::process::Command::new("git")
-            .args(["commit", "--allow-empty", "-m", "init"])
+        // Identity passed explicitly: CI runners have none configured, and a
+        // failed commit used to be ignored, leaving `main` without a commit.
+        let out = tokio::process::Command::new("git")
+            .args(["-c", "user.name=gid-test", "-c", "user.email=gid-test@example.com",
+                   "commit", "--allow-empty", "-m", "init"])
             .current_dir(repo)
             .output()
             .await
             .unwrap();
+        assert!(out.status.success(), "git commit failed: {}", String::from_utf8_lossy(&out.stderr));
 
         let mgr = GitWorktreeManager::new(repo);
         let existing = mgr.list_existing().await.unwrap();
@@ -301,12 +305,16 @@ mod tests {
             .output()
             .await
             .unwrap();
-        tokio::process::Command::new("git")
-            .args(["commit", "--allow-empty", "-m", "init"])
+        // Identity passed explicitly: CI runners have none configured, and a
+        // failed commit used to be ignored, leaving `main` without a commit.
+        let out = tokio::process::Command::new("git")
+            .args(["-c", "user.name=gid-test", "-c", "user.email=gid-test@example.com",
+                   "commit", "--allow-empty", "-m", "init"])
             .current_dir(repo)
             .output()
             .await
             .unwrap();
+        assert!(out.status.success(), "git commit failed: {}", String::from_utf8_lossy(&out.stderr));
 
         let mgr = GitWorktreeManager::new(repo)
             .with_worktree_base(wt_base.path());

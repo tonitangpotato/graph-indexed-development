@@ -26,6 +26,15 @@ pub fn save_graph(graph: &Graph, path: &Path) -> Result<()> {
 /// Find the graph file in a project directory.
 /// Searches: .gid/graph.yml, .gid/graph.yaml, graph.yml, graph.yaml
 pub fn find_graph_file(project_dir: &Path) -> Option<std::path::PathBuf> {
+    // A shared project: its `.gid/` no longer holds a graph (moved aside on
+    // share); the graph is the local cache. Without this the walk-up would
+    // continue past the project and pick up a parent directory's graph.
+    let gid = project_dir.join(".gid");
+    if gid.is_dir() {
+        if let Some(cache) = crate::storage::shared_redirect(&gid) {
+            return Some(cache.join("graph.db"));
+        }
+    }
     let candidates = [
         project_dir.join(".gid/graph.yml"),
         project_dir.join(".gid/graph.yaml"),

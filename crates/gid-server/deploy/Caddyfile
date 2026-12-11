@@ -1,0 +1,16 @@
+# /etc/caddy/Caddyfile — replace gid.example.com with the real name.
+# Caddy gets and renews the TLS certificate by itself (ports 80 + 443 open).
+gid.example.com {
+	encode gzip
+	# Long polls wait up to 60 s.
+	reverse_proxy 127.0.0.1:7700 {
+		transport http {
+			read_timeout 90s
+		}
+	}
+	# Only the API exists; no directory listing, no other paths.
+	log {
+		output file /var/log/caddy/gid.log
+		format json
+	}
+}

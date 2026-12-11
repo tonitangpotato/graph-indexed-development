@@ -1,0 +1,29 @@
+# /etc/systemd/system/gid-server.service
+[Unit]
+Description=gid-server (shared project graphs)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=gid
+Group=gid
+Environment=GID_SERVER_DATA=/var/lib/gid-server
+Environment=RUST_LOG=info
+# Loopback only: Caddy terminates TLS in front of it.
+ExecStart=/usr/local/bin/gid-server serve --listen 127.0.0.1:7700 --behind-proxy
+Restart=on-failure
+RestartSec=3
+
+# Hardening: it only needs its data directory.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ReadWritePaths=/var/lib/gid-server
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryMax=512M
+
+[Install]
+WantedBy=multi-user.target

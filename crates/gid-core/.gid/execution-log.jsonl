@@ -1,0 +1,25 @@
+{"event":"plan","total_tasks":0,"layers":0,"ts":"2026-12-11T22:46:54.415553930Z"}
+{"event":"advise","passed":true,"score":100,"issues":0,"ts":"2026-12-11T22:46:54.415685478Z"}
+{"event":"complete","total_turns":0,"total_tokens":0,"duration_s":0,"failed":0,"ts":"2026-12-11T22:46:54.415796730Z"}
+{"event":"plan","total_tasks":1,"layers":1,"ts":"2026-12-11T22:46:54.418067647Z"}
+{"event":"task_start","task_id":"a","layer":0,"ts":"2026-12-11T22:46:54.456649658Z"}
+{"event":"task_failed","task_id":"a","reason":"Task 'a' failed after 0 retries. Output: Error: compilation failed","turns":3,"ts":"2026-12-11T22:46:54.457527472Z"}
+{"event":"advise","passed":false,"score":88,"issues":2,"ts":"2026-12-11T22:46:54.466692317Z"}
+{"event":"complete","total_turns":3,"total_tokens":500,"duration_s":0,"failed":1,"ts":"2026-12-11T22:46:54.467067540Z"}
+{"event":"plan","total_tasks":2,"layers":2,"ts":"2026-12-11T22:46:54.468070514Z"}
+{"event":"task_start","task_id":"a","layer":0,"ts":"2026-12-11T22:46:54.472159463Z"}
+{"event":"task_done","task_id":"a","turns":5,"tokens":1000,"duration_s":0,"verify":"pass","ts":"2026-12-11T22:46:54.472573903Z"}
+{"event":"task_start","task_id":"b","layer":1,"ts":"2026-12-11T22:46:54.484707793Z"}
+{"event":"task_done","task_id":"b","turns":5,"tokens":1000,"duration_s":0,"verify":"pass","ts":"2026-12-11T22:46:54.485164040Z"}
+{"event":"advise","passed":true,"score":96,"issues":2,"ts":"2026-12-11T22:46:54.491174791Z"}
+{"event":"complete","total_turns":10,"total_tokens":2000,"duration_s":0,"failed":0,"ts":"2026-12-11T22:46:54.491581003Z"}
+{"event":"plan","total_tasks":1,"layers":1,"ts":"2026-12-11T22:46:54.492467018Z"}
+{"event":"task_start","task_id":"a","layer":0,"ts":"2026-12-11T22:46:54.496674424Z"}
+{"event":"task_done","task_id":"a","turns":5,"tokens":1000,"duration_s":0,"verify":"pass","ts":"2026-12-11T22:46:54.497125515Z"}
+{"event":"advise","passed":false,"score":88,"issues":2,"ts":"2026-12-11T22:46:54.501983988Z"}
+{"event":"complete","total_turns":5,"total_tokens":1000,"duration_s":0,"failed":0,"ts":"2026-12-11T22:46:54.502314276Z"}
+{"event":"plan","total_tasks":2,"layers":1,"ts":"2026-12-11T22:46:54.503144779Z"}
+{"event":"task_start","task_id":"b","layer":0,"ts":"2026-12-11T22:46:54.506565248Z"}
+{"event":"task_done","task_id":"b","turns":1,"tokens":100,"duration_s":0,"verify":"pass","ts":"2026-12-11T22:46:54.506907996Z"}
+{"event":"advise","passed":false,"score":76,"issues":4,"ts":"2026-12-11T22:46:54.511914703Z"}
+{"event":"complete","total_turns":1,"total_tokens":100,"duration_s":0,"failed":0,"ts":"2026-12-11T22:46:54.512299349Z"}

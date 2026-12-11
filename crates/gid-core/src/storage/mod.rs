@@ -26,12 +26,19 @@
 pub mod error;
 pub mod trait_def;
 pub mod schema;
+pub mod wire;
 
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
 
 #[cfg(feature = "sqlite")]
 pub mod migration;
+
+#[cfg(feature = "sqlite")]
+pub mod gitint;
+
+#[cfg(feature = "remote")]
+pub mod remote;
 
 #[cfg(test)]
 #[cfg(feature = "sqlite")]
@@ -90,6 +97,62 @@ pub fn detect_backend(gid_dir: &std::path::Path) -> StorageBackend {
         // New project — default to SQLite
         StorageBackend::Sqlite
     }
+}
+
+// =============================================================================
+// Shared projects (gid-server): `.gid/` → local cache of the shared graph
+// =============================================================================
+
+/// Where the redirect map lives: `$XDG_CONFIG_HOME/gid/shared.json` (else
+/// `~/.config/gid/shared.json`) — outside every repo, so a project's `.gid/`
+/// never carries machine paths or server addresses into git.
+/// Format: `{"<absolute .gid dir>": "<absolute cache dir>"}`.
+pub fn shared_map_path() -> Option<std::path::PathBuf> {
+    crate::project_registry::default_registry_path().ok()
+        .and_then(|p| p.parent().map(|d| d.join("shared.json")))
+}
+
+fn shared_key(gid_dir: &std::path::Path) -> String {
+    gid_dir.canonicalize().unwrap_or_else(|_| gid_dir.to_path_buf()).to_string_lossy().into_owned()
+}
+
+fn read_shared_map(map: &std::path::Path) -> std::collections::BTreeMap<String, String> {
+    std::fs::read_to_string(map).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+/// The shared cache a `.gid/` dir is redirected to (its graph.db must exist).
+pub fn shared_redirect_in(map: &std::path::Path, gid_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let d = std::path::PathBuf::from(read_shared_map(map).get(&shared_key(gid_dir))?);
+    d.join("graph.db").is_file().then_some(d)
+}
+
+pub fn shared_redirect(gid_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    shared_redirect_in(&shared_map_path()?, gid_dir)
+}
+
+/// Record (Some) or remove (None) a redirect. Atomic write.
+pub fn set_shared_redirect_in(map: &std::path::Path, gid_dir: &std::path::Path, cache: Option<&std::path::Path>) -> std::io::Result<()> {
+    let mut m = read_shared_map(map);
+    match cache {
+        Some(c) => { m.insert(shared_key(gid_dir), c.to_string_lossy().into_owned()); }
+        None => { m.remove(&shared_key(gid_dir)); }
+    }
+    if let Some(d) = map.parent() { std::fs::create_dir_all(d)?; }
+    let tmp = map.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(&m).unwrap_or_default())?;
+    std::fs::rename(tmp, map)
+}
+
+pub fn set_shared_redirect(gid_dir: &std::path::Path, cache: Option<&std::path::Path>) -> std::io::Result<()> {
+    let map = shared_map_path().ok_or_else(|| std::io::Error::other("no config dir"))?;
+    set_shared_redirect_in(&map, gid_dir, cache)
+}
+
+/// The directory whose graph is actually used: the shared cache when the
+/// project is shared, else `gid_dir`. Every load/save in this crate goes
+/// through it, so the gid CLI, extract, and RustClaw follow the redirect.
+pub fn effective_gid_dir(gid_dir: &std::path::Path) -> std::path::PathBuf {
+    shared_redirect(gid_dir).unwrap_or_else(|| gid_dir.to_path_buf())
 }
 
 /// Resolve backend from explicit flag or auto-detection.
@@ -234,6 +297,17 @@ pub fn load_call_graph_provenance(db_path: &std::path::Path) -> crate::CallGraph
 /// so we only need `PutNode` + `AddEdge` operations.
 #[cfg(feature = "sqlite")]
 pub fn save_graph_to_sqlite(graph: &crate::Graph, db_path: &std::path::Path) -> Result<(), StorageError> {
+    // A shared project's cache: write only the difference to what is on
+    // disk, through the diff save — that is what queues it for the server.
+    // (Same replace-everything semantics as below; a caller holding a graph
+    // loaded before someone else's pull would delete those nodes, as it
+    // would locally. GraphManager and extract use the fingerprinted diff.)
+    #[cfg(feature = "remote")]
+    if db_path.parent().is_some_and(remote::is_shared_cache) {
+        let on_disk = load_graph_from_sqlite(db_path)?;
+        save_graph_diff_to_sqlite(&GraphFingerprint::of(&on_disk), graph, db_path)?;
+        return Ok(());
+    }
     let storage = SqliteStorage::open(db_path)?;
 
     // Build batch operations: delete all existing, then insert all new
@@ -368,6 +442,14 @@ pub fn save_graph_diff_to_sqlite(before: &GraphFingerprint, after: &crate::Graph
     if !ops.is_empty() {
         // Same FK handling as the full save: graphs may hold edges whose
         // endpoint is not a node.
+        // A shared project's cache (sync.db beside graph.db): the same ops
+        // go to the outbox — first, so a crash between the two writes
+        // cannot drop an edit (remote.rs) — and every tool that saves
+        // through here (agent, Workbench, gid CLI) shares its edits.
+        #[cfg(feature = "remote")]
+        if let Some(dir) = db_path.parent().filter(|d| remote::is_shared_cache(d)) {
+            remote::queue(dir, &ops)?;
+        }
         storage.execute_migration_batch(&ops)?;
     }
     if before.project_changed(after) {
@@ -392,6 +474,9 @@ pub fn load_graph_auto(
     gid_dir: &std::path::Path,
     explicit_backend: Option<StorageBackend>,
 ) -> Result<crate::Graph, Box<dyn std::error::Error + Send + Sync>> {
+    let redirected = shared_redirect(gid_dir);
+    let gid_dir = redirected.as_deref().unwrap_or(gid_dir);
+    let explicit_backend = if redirected.is_some() { Some(StorageBackend::Sqlite) } else { explicit_backend };
     let backend = resolve_backend(explicit_backend, gid_dir);
     match backend {
         StorageBackend::Yaml => {
@@ -435,6 +520,9 @@ pub fn save_graph_auto(
     gid_dir: &std::path::Path,
     explicit_backend: Option<StorageBackend>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let redirected = shared_redirect(gid_dir);
+    let gid_dir = redirected.as_deref().unwrap_or(gid_dir);
+    let explicit_backend = if redirected.is_some() { Some(StorageBackend::Sqlite) } else { explicit_backend };
     let backend = resolve_backend(explicit_backend, gid_dir);
     match backend {
         StorageBackend::Yaml => {
@@ -542,6 +630,30 @@ mod diff_tests {
         assert!(disk.get_node("x").is_some(), "other writer's node lost");
         assert_eq!(disk.get_node("a").unwrap().status, NodeStatus::Done);
         assert_eq!(disk.edges.len(), 2, "edges: {:?}", disk.edges);
+    }
+}
+
+#[cfg(test)]
+mod shared_redirect_tests {
+    use super::*;
+
+    #[test]
+    fn redirect_map_roundtrip() {
+        let d = tempfile::tempdir().unwrap();
+        let map = d.path().join("cfg/gid/shared.json");
+        let gid = d.path().join("proj/.gid");
+        let cache = d.path().join("cache");
+        std::fs::create_dir_all(&gid).unwrap();
+        std::fs::create_dir_all(&cache).unwrap();
+        assert!(shared_redirect_in(&map, &gid).is_none());
+        set_shared_redirect_in(&map, &gid, Some(&cache)).unwrap();
+        assert!(shared_redirect_in(&map, &gid).is_none(), "no graph.db in the cache yet → not followed");
+        std::fs::write(cache.join("graph.db"), b"").unwrap();
+        assert_eq!(shared_redirect_in(&map, &gid), Some(cache.clone()));
+        // Same dir through a different spelling.
+        assert_eq!(shared_redirect_in(&map, &d.path().join("proj/./.gid")), Some(cache));
+        set_shared_redirect_in(&map, &gid, None).unwrap();
+        assert!(shared_redirect_in(&map, &gid).is_none());
     }
 }
 

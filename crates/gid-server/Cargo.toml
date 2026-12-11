@@ -1,0 +1,35 @@
+[package]
+name = "gid-server"
+version = "0.1.0"
+edition = "2021"
+description = "Shared project graph server for gid: per-project SQLite, node versions, change feed, token auth"
+license = "MIT"
+authors = ["tonitangpotato"]
+repository = "https://github.com/tonitangpotato/graph-indexed-development"
+publish = false
+
+[[bin]]
+name = "gid-server"
+path = "src/main.rs"
+
+[dependencies]
+gid-core = { path = "../gid-core", features = ["sqlite"] }
+# Same major as gid-core: two libsqlite3-sys versions cannot link together.
+rusqlite = { version = "0.32", features = ["bundled"] }
+axum = "0.8"
+tokio = { version = "1", features = ["full"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+hex = "0.4"
+rand = "0.8"
+clap = { workspace = true, features = ["env"] }
+anyhow = { workspace = true }
+chrono = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+gid-core = { path = "../gid-core", features = ["remote"] }
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+tempfile = "3"

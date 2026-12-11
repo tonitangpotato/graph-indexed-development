@@ -100,7 +100,25 @@ enum Commands {
         /// Enable drift detection between graph and .gid/ artifacts (ISS-059).
         #[arg(long)]
         check_drift: bool,
+        /// Show the graph-side repairs for auto-fixable drift (implies --check-drift).
+        /// Dry-run unless --apply is also given (ISS-059 §3.6, GUARD-59.2).
+        #[arg(long)]
+        fix_drift: bool,
+        /// With --fix-drift: write the repairs to the graph.
+        #[arg(long)]
+        apply: bool,
+        /// Any remaining drift finding exits 1 (structural problems exit 2) — for CI (§3.7).
+        #[arg(long)]
+        strict: bool,
+        /// Check the abstract layer against the code layer (DESIGN-abstract-layer §4.2):
+        /// owned files exist, interfaces resolve, guard checks hold.
+        #[arg(long)]
+        abstract_layer: bool,
     },
+
+    /// Abstract layer (DESIGN-abstract-layer): components / guards / decisions / goals
+    #[command(subcommand)]
+    Abstract(AbstractCommands),
 
     /// Back-fill `doc_path` on graph nodes per ISS-058 §3.4 conventions.
     ///
@@ -174,6 +192,33 @@ enum Commands {
 
     /// Show project overview: node/edge counts, languages, features
     About,
+
+    /// Graph as deterministic text (git textconv for graph.db; DESIGN-abstract-layer §3.4)
+    Export {
+        /// graph.db to render (git passes a temp copy); default: this project's graph
+        file: Option<PathBuf>,
+        /// Text rendering (the only format for now)
+        #[arg(long, default_value_t = true)]
+        text: bool,
+    },
+
+    /// git merge driver for graph.db: three-way merge by node/edge (%O %A %B %P)
+    MergeDriver {
+        base: PathBuf,
+        ours: PathBuf,
+        theirs: PathBuf,
+        /// Path in the work tree (for messages)
+        path: Option<String>,
+    },
+
+    /// pre-commit step: VACUUM staged graph.db files, re-stage, refuse secrets
+    GitPrecommit,
+
+    /// Wire graph.db diff/merge/pre-commit into this clone's .git/ (no tracked file changes)
+    GitSetup {
+        /// Repository root (default: current directory)
+        repo: Option<PathBuf>,
+    },
 
     /// List tasks with optional status filter
     Tasks {
@@ -330,6 +375,14 @@ enum Commands {
         /// Show impact analysis
         #[arg(short, long)]
         impact: bool,
+    },
+
+    /// What is this node and what touches it: resolves a loose reference
+    /// (id, title, file path, name segment), then shows its fields, direct
+    /// edges by relation in both directions, and transitive impact.
+    Understand {
+        /// Node id, title, file path or name
+        reference: String,
     },
 
     /// Search for relevant code nodes by keywords
@@ -865,6 +918,40 @@ enum ArtifactCommands {
 }
 
 #[derive(Subcommand)]
+enum AbstractCommands {
+    /// Draft components from the Infomap clusters in the graph: a model names
+    /// each cluster and writes its responsibility + interface. Drafts are
+    /// marked `draft: true` and are not injected into agents until confirmed.
+    Draft {
+        /// Model for the `claude` CLI (default: claude-haiku-4-5)
+        #[arg(long, default_value = "claude-haiku-4-5")]
+        model: String,
+        /// Max public symbols per cluster shown to the model
+        #[arg(long, default_value_t = 60)]
+        max_symbols: usize,
+        /// Print the drafts without writing them
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Confirm a draft component (drops `draft`), optionally renaming its id
+    Confirm { id: String, #[arg(long)] new_id: Option<String> },
+    /// Add or replace guards / decisions / goals / components from a YAML or JSON
+    /// file: a list of objects each with a `kind` (guard|decision|goal|component)
+    Add { file: PathBuf },
+    /// List the abstract layer
+    List,
+    /// Write .gid/BRIEF.md (one page for a new agent) and print it
+    Brief { #[arg(long)] no_write: bool },
+    /// Promote drafts that pass the mechanical checks (files exist, interface
+    /// symbols exist, ≤ 40 files, no file already owned, responsibility
+    /// written); report why the others stay drafts
+    Promote { #[arg(long)] dry_run: bool },
+    /// Why is this written this way: the component a file or symbol belongs
+    /// to, the guards in scope and the decisions that affect it
+    Why { reference: String },
+}
+
+#[derive(Subcommand)]
 enum QueryCommands {
     /// Impact analysis: what nodes are affected if this node changes?
     Impact {
@@ -1128,9 +1215,13 @@ fn main() -> Result<()> {
             let ctx = resolve_graph_ctx(cli.graph, backend_arg)?;
             cmd_loop(&ctx, action, cli.json)
         }
-        Commands::Validate { check_drift } => {
+        Commands::Validate { check_drift, fix_drift, apply, strict, abstract_layer } => {
             let ctx = resolve_graph_ctx(cli.graph, backend_arg)?;
-            cmd_validate_ctx(&ctx, check_drift, cli.json)
+            cmd_validate_ctx(&ctx, check_drift || fix_drift || strict, DriftOpts { fix: fix_drift, apply, strict }, abstract_layer, cli.json)
+        }
+        Commands::Abstract(cmd) => {
+            let ctx = resolve_graph_ctx(cli.graph, backend_arg)?;
+            cmd_abstract(&ctx, cmd, cli.json)
         }
         Commands::BackfillDocPath { apply, verbose } => {
             let ctx = resolve_graph_ctx(cli.graph, backend_arg)?;
@@ -1162,6 +1253,34 @@ fn main() -> Result<()> {
                 }
             };
             cmd_repair_ctx(&ctx, opts, dry_run, yes, no_backup, cli.json)
+        }
+        Commands::Export { file, text: _ } => {
+            let path = match file {
+                Some(f) => f,
+                None => resolve_graph_ctx(cli.graph, backend_arg)?.gid_dir.join("graph.db"),
+            };
+            let g = gid_core::storage::gitint::load_any(&path).map_err(|e| anyhow!("{}: {e}", path.display()))?;
+            // A closed pipe (`| head`, git stopping early) is not an error.
+            use std::io::Write;
+            let _ = std::io::stdout().write_all(gid_core::storage::gitint::export_text(&g).as_bytes());
+            Ok(())
+        }
+        Commands::MergeDriver { base, ours, theirs, path } => cmd_merge_driver(&base, &ours, &theirs, path.as_deref()),
+        Commands::GitPrecommit => cmd_git_precommit(),
+        Commands::GitSetup { repo } => {
+            let repo = repo.unwrap_or_else(|| PathBuf::from("."));
+            let me = std::env::current_exe()?;
+            let did = gid_core::storage::gitint::install(&repo, &me)?;
+            if did.is_empty() { println!("already set up: {}", repo.display()); } else { for d in did { println!("✓ {d}"); } }
+            Ok(())
+        }
+        Commands::Understand { reference } => {
+            let ctx = resolve_graph_ctx(cli.graph, backend_arg)?;
+            let graph = ctx.load()?;
+            let u = gid_core::understand::understand(&graph, &reference);
+            if cli.json { println!("{}", serde_json::to_string_pretty(&gid_core::understand::render_json(&u))?); }
+            else { print!("{}", gid_core::understand::render_text(&u, &reference)); }
+            Ok(())
         }
         Commands::About => {
             let ctx = resolve_graph_ctx(cli.graph, backend_arg)?;
@@ -1477,6 +1596,193 @@ impl GraphContext {
 }
 
 /// Resolve graph context: find `.gid/` directory, parse backend flag, auto-detect.
+/// git merge driver: exit 0 = merged cleanly (ours rewritten), 1 = merged
+/// with field conflicts (ours rewritten, conflicts listed — git marks the path
+/// conflicted so a person looks; the file is still a valid graph).
+fn cmd_merge_driver(base: &Path, ours: &Path, theirs: &Path, path: Option<&str>) -> Result<()> {
+    use gid_core::storage::gitint;
+    let (b, o, t) = (gitint::load_any(base)?, gitint::load_any(ours)?, gitint::load_any(theirs)?);
+    let (m, conflicts) = gitint::merge3(&b, &o, &t);
+    gitint::write_fresh(&m, ours)?;
+    let name = path.unwrap_or("graph.db");
+    if conflicts.is_empty() {
+        eprintln!("gid: merged {name} ({} nodes, {} edges)", m.nodes.len(), m.edges.len());
+        return Ok(());
+    }
+    eprintln!("gid: merged {name} with {} conflict(s) — kept ours for these; edit with gid, then `git add {name}`:", conflicts.len());
+    for c in &conflicts {
+        eprintln!("  {} · {}: ours={} theirs={}", c.node, c.field, c.ours, c.theirs);
+    }
+    std::process::exit(1);
+}
+
+/// pre-commit: every staged graph database is checkpointed + VACUUMed and
+/// re-staged; secrets in authored nodes refuse the commit; home paths too
+/// when `git config gid.public true`.
+fn cmd_git_precommit() -> Result<()> {
+    use gid_core::storage::gitint;
+    let out = std::process::Command::new("git").args(["diff", "--cached", "--name-only", "--diff-filter=AM", "-z"]).output()?;
+    let top = String::from_utf8(std::process::Command::new("git").args(["rev-parse", "--show-toplevel"]).output()?.stdout)?.trim().to_string();
+    let dbs: Vec<PathBuf> = out.stdout.split(|b| *b == 0)
+        .filter_map(|p| std::str::from_utf8(p).ok())
+        .filter(|p| p.ends_with("/graph.db") || *p == "graph.db")
+        .filter(|p| p.contains(".gid"))
+        .map(|p| Path::new(&top).join(p))
+        .collect();
+    if dbs.is_empty() { return Ok(()); }
+    let r = gitint::precommit_check(&dbs);
+    for (p, b, a) in &r.vacuumed {
+        if b != a { eprintln!("gid: {} {:.1}MB → {:.1}MB", p.display(), *b as f64 / 1048576.0, *a as f64 / 1048576.0); }
+        let st = std::process::Command::new("git").arg("add").arg(p).status()?;
+        if !st.success() { bail!("git add {} failed", p.display()); }
+    }
+    for (p, e) in &r.vacuum_failed { eprintln!("gid: ⚠ {} not compacted ({e}); committing as is", p.display()); }
+    let public = std::process::Command::new("git").args(["config", "--bool", "gid.public"]).output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "true").unwrap_or(false);
+    let mut block = false;
+    if !r.secrets.is_empty() {
+        block = true;
+        eprintln!("✋ gid: graph has secret-shaped strings (record only where a secret lives: secret://…, a path):");
+        for (p, f) in &r.secrets { eprintln!("  {} · {} · {} · {}", p.display(), f.node, f.field, f.kind); }
+    }
+    if !r.paths.is_empty() {
+        if public { block = true; eprintln!("✋ gid: home-directory paths in a public repo's graph:"); }
+        else { eprintln!("gid: note — home-directory paths in the graph (blocks when gid.public=true):"); }
+        for (p, f) in r.paths.iter().take(10) { eprintln!("  {} · {} · {}", p.display(), f.node, f.field); }
+    }
+    if block { eprintln!("Fix the nodes (gid task-update / Workbench), or bypass with git commit --no-verify."); std::process::exit(1); }
+    Ok(())
+}
+
+fn cmd_abstract(ctx: &GraphContext, cmd: AbstractCommands, json: bool) -> Result<()> {
+    use gid_core::abstract_layer as al;
+    match cmd {
+        AbstractCommands::List => {
+            let g = ctx.load()?;
+            let l = al::read(&g);
+            if json { println!("{}", serde_json::to_string_pretty(&l)?); return Ok(()); }
+            println!("components ({}):", l.components.len());
+            for c in &l.components { println!("  {}{} — {} [{} files]", c.id, if c.draft { " (draft)" } else { "" }, c.title, c.owns.len()); }
+            println!("guards ({}):", l.guards.len());
+            for x in &l.guards { println!("  {} — {}", x.id, x.text); }
+            println!("decisions ({}):", l.decisions.len());
+            for x in &l.decisions { println!("  {} — {}", x.id, x.title); }
+            println!("goals ({}):", l.goals.len());
+            for x in &l.goals { println!("  {} [{}] — {}", x.id, x.status.clone().unwrap_or_default(), x.text); }
+            Ok(())
+        }
+        AbstractCommands::Promote { dry_run } => {
+            let mut g = ctx.load()?;
+            let p = al::promote_drafts(&mut g);
+            if !dry_run && !p.promoted.is_empty() { ctx.save(&g)?; }
+            if json { println!("{}", serde_json::to_string_pretty(&p)?); return Ok(()); }
+            println!("{} {} draft(s)", if dry_run { "would promote" } else { "promoted" }, p.promoted.len());
+            for id in &p.promoted { println!("  ✓ {id}"); }
+            println!("kept as drafts: {}", p.kept.len());
+            for (id, why) in &p.kept { println!("  · {id}: {}", why.join("; ")); }
+            Ok(())
+        }
+        AbstractCommands::Why { reference } => {
+            let g = ctx.load()?;
+            let l = al::read(&g);
+            match al::why(&g, &l, &reference) {
+                Some(w) => print!("{}", al::render_why(&w)),
+                None => println!("No file or code symbol matches '{reference}'."),
+            }
+            Ok(())
+        }
+        AbstractCommands::Brief { no_write } => {
+            let g = ctx.load()?;
+            let name = g.project.as_ref().map(|p| p.name.clone()).unwrap_or_else(|| ctx.gid_dir.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "project".into()));
+            let b = al::brief(&g, &name);
+            if !no_write {
+                // Next to the graph it describes (engram's lives in .gid-v03-context/,
+                // not the frozen .gid/).
+                let dir = ctx.gid_dir.clone();
+                std::fs::create_dir_all(&dir)?;
+                std::fs::write(dir.join("BRIEF.md"), &b)?;
+                eprintln!("wrote {}", dir.join("BRIEF.md").display());
+            }
+            print!("{b}");
+            Ok(())
+        }
+        AbstractCommands::Confirm { id, new_id } => {
+            let mut g = ctx.load()?;
+            let id = al::confirm(&mut g, &id, new_id.as_deref()).map_err(|e| anyhow!(e))?;
+            ctx.save(&g)?;
+            println!("✓ confirmed {id}");
+            Ok(())
+        }
+        AbstractCommands::Add { file } => {
+            let text = std::fs::read_to_string(&file)?;
+            let items: Vec<serde_json::Value> = if file.extension().and_then(|e| e.to_str()) == Some("json") {
+                serde_json::from_str(&text)?
+            } else {
+                serde_yaml::from_str(&text)?
+            };
+            let mut g = ctx.load()?;
+            let mut n = 0;
+            for it in items {
+                let kind = it["kind"].as_str().unwrap_or("").to_string();
+                let mut body = it.clone();
+                if let Some(o) = body.as_object_mut() { o.remove("kind"); }
+                match kind.as_str() {
+                    "guard" => { let x: al::Guard = serde_json::from_value(body)?; ensure_prefix(&x.id, "guard:")?; al::upsert(&mut g, x.to_node(), x.edges()); }
+                    "decision" => { let x: al::Decision = serde_json::from_value(body)?; ensure_prefix(&x.id, "dec:")?; al::upsert(&mut g, x.to_node(), x.edges()); }
+                    "goal" => { let x: al::Goal = serde_json::from_value(body)?; ensure_prefix(&x.id, "goal:")?; al::upsert(&mut g, x.to_node(), x.edges()); }
+                    "component" => { let x: al::Component = serde_json::from_value(body)?; ensure_prefix(&x.id, "comp:")?; al::upsert(&mut g, x.to_node(), x.edges()); }
+                    other => bail!("item {n}: unknown kind {other:?} (guard|decision|goal|component)"),
+                }
+                n += 1;
+            }
+            ctx.save(&g)?;
+            println!("✓ {n} item(s) written");
+            Ok(())
+        }
+        AbstractCommands::Draft { model, max_symbols, dry_run } => {
+            let rt = tokio::runtime::Runtime::new()?;
+            rt.block_on(cmd_abstract_draft(ctx, &model, max_symbols, dry_run, json))
+        }
+    }
+}
+
+fn ensure_prefix(id: &str, p: &str) -> Result<()> {
+    if id.starts_with(p) { Ok(()) } else { bail!("id {id:?} must start with {p:?}") }
+}
+
+async fn cmd_abstract_draft(ctx: &GraphContext, model: &str, max_symbols: usize, dry_run: bool, json: bool) -> Result<()> {
+    use gid_core::abstract_layer as al;
+    use gid_core::infer::SimpleLlm;
+    let mut g = ctx.load()?;
+    let inputs = al::cluster_inputs(&g, max_symbols);
+    if inputs.is_empty() { bail!("no infer:component:* clusters in the graph — run `gid infer --level component --no-llm` first"); }
+    let llm = gid_core::infer::CliLlm::new(model);
+    let mut taken: std::collections::BTreeSet<String> = g.nodes.iter().filter(|n| n.id.starts_with("comp:")).map(|n| n.id.clone()).collect();
+    let mut drafts = Vec::new();
+    for ci in &inputs {
+        let prompt = format!("{}
+
+{}", al::DRAFT_SYSTEM, al::draft_prompt(ci));
+        eprintln!("drafting {} ({} files)…", ci.id, ci.files.len());
+        let reply = match llm.complete(&prompt).await { Ok(r) => r, Err(e) => { eprintln!("  model failed: {e}"); continue; } };
+        match al::parse_draft(&reply, ci, &taken) {
+            Some(c) => { taken.insert(c.id.clone()); eprintln!("  → {} {}", c.id, c.title); drafts.push(c); }
+            None => eprintln!("  could not parse reply: {}", reply.chars().take(200).collect::<String>()),
+        }
+    }
+    if json { println!("{}", serde_json::to_string_pretty(&drafts)?); }
+    else { for c in &drafts { println!("{} — {}
+  {}
+  files: {}
+  interface: {}
+", c.id, c.title, c.responsibility, c.owns.join(", "), c.interface.join(" · ")); } }
+    if dry_run { eprintln!("dry run: {} drafts, nothing written", drafts.len()); return Ok(()); }
+    for c in &drafts { al::upsert(&mut g, c.to_node(), c.edges()); }
+    ctx.save(&g)?;
+    eprintln!("✓ {} draft component(s) written (confirm with `gid abstract confirm <id> [--new-id <slug>]`)", drafts.len());
+    Ok(())
+}
+
 fn resolve_graph_ctx(graph_arg: Option<PathBuf>, backend_arg: Option<String>) -> Result<GraphContext> {
     // Find the graph.yml path (which tells us where .gid/ is)
     let graph_yml = resolve_graph_path(graph_arg)?;
@@ -1685,8 +1991,22 @@ fn describe_step(step: &gid_core::loop_engine::Step) -> serde_json::Value {
     }
 }
 
-fn cmd_validate_ctx(ctx: &GraphContext, check_drift: bool, json: bool) -> Result<()> {
-    let graph = ctx.load()?;
+#[derive(Clone, Copy, Default)]
+struct DriftOpts { fix: bool, apply: bool, strict: bool }
+
+fn cmd_validate_ctx(ctx: &GraphContext, check_drift: bool, opts: DriftOpts, abstract_layer: bool, json: bool) -> Result<()> {
+    let mut graph = ctx.load()?;
+    // With --json everything goes into ONE document at the end (two JSON
+    // documents on stdout are unparseable for any client, e.g. the MCP server).
+    let abstract_problems = abstract_layer.then(|| gid_core::abstract_layer::validate(&graph));
+    if let (Some(problems), false) = (&abstract_problems, json) {
+        if problems.is_empty() { println!("✓ abstract layer agrees with the code layer"); }
+        else {
+            println!("abstract layer: {} problem(s)", problems.len());
+            for p in problems { println!("  [{}] {} — {}", p.kind, p.node, p.detail); }
+        }
+    }
+    let guard_violated = abstract_problems.as_ref().is_some_and(|ps| ps.iter().any(|p| p.kind == "guard-violated"));
     let validator = Validator::new(&graph);
     let result = validator.validate();
 
@@ -1713,12 +2033,27 @@ fn cmd_validate_ctx(ctx: &GraphContext, check_drift: bool, json: bool) -> Result
             project_name,
             project_root.clone(),
         ) {
-            Ok(store) => Some(gid_core::validate::drift::check_drift(
-                &graph,
-                &store,
-                &project_root,
-                &project_config.drift,
-            )),
+            Ok(store) => {
+                use gid_core::validate::drift;
+                let run = |g: &gid_core::Graph| drift::check_drift_with_ledgers(g, &store, &project_root, &project_config.drift, &project_config.ledgers);
+                let mut report = run(&graph);
+                if opts.fix {
+                    let plan = drift::planned_fixes(&report);
+                    if plan.is_empty() {
+                        eprintln!("--fix-drift: nothing auto-fixable");
+                    } else if !opts.apply {
+                        eprintln!("--fix-drift (dry run — add --apply to write):");
+                        for f in &plan { eprintln!("  {}", drift::render_fix(f)); }
+                    } else {
+                        let done = drift::apply_fixes(&mut graph, &plan);
+                        ctx.save(&graph)?;
+                        eprintln!("--fix-drift --apply: {} change(s)", done.len());
+                        for d in &done { eprintln!("  ✓ {d}"); }
+                        report = run(&graph);
+                    }
+                }
+                Some(report)
+            }
             Err(e) => {
                 // Hard-failing here would defeat drift's purpose (it must run
                 // on half-broken projects). Surface the issue and continue
@@ -1751,6 +2086,9 @@ fn cmd_validate_ctx(ctx: &GraphContext, check_drift: bool, json: bool) -> Result
             payload["drift"] = serde_json::to_value(report)
                 .unwrap_or_else(|_| serde_json::json!({"error": "serialize drift report failed"}));
         }
+        if let Some(ref problems) = abstract_problems {
+            payload["abstract_layer"] = serde_json::to_value(problems)?;
+        }
         println!("{}", payload);
     } else {
         println!("{}", result);
@@ -1774,7 +2112,14 @@ fn cmd_validate_ctx(ctx: &GraphContext, check_drift: bool, json: bool) -> Result
         })
         .unwrap_or(false);
 
-    if !result.is_valid() || drift_has_errors {
+    // §3.7: structural problems 2 > drift 1 under --strict. Without --strict,
+    // the historic contract stays: invalid graph or error-severity drift → 1.
+    if guard_violated { std::process::exit(1); }
+    let drift_any = drift_report.as_ref().is_some_and(|r| !r.findings.is_empty());
+    if opts.strict {
+        if !result.is_valid() { std::process::exit(2); }
+        if drift_any { std::process::exit(1); }
+    } else if !result.is_valid() || drift_has_errors {
         std::process::exit(1);
     }
     Ok(())
@@ -3137,8 +3482,8 @@ fn cmd_extract(opts: ExtractOpts<'_>) -> Result<()> {
     } else {
         // ISS-091: only a graph that belongs to this extract — the dir's own
         // .gid, or the cwd's (`cd proj && gid extract src`). A graph found
-        // further up belongs to some enclosing workspace: ~//clawd
-        // has a .gid, and 14 sub-projects without one had their code written
+        // further up belongs to some enclosing workspace: a home-level `clawd`
+        // dir had a .gid, and 14 sub-projects without one had their code written
         // into it. Refuse that instead of guessing.
         let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
         let abs = canon(&dir);
@@ -5595,27 +5940,45 @@ async fn cmd_infer(
         Some(gid_core::infer::CliLlm::new(model))
     };
 
-    // Handle --phase for step-by-step execution
+    // --phase (infer-integration §3.5): each phase reads the previous one's
+    // cached result from <gid_dir>/cache/, so a labeling rerun (the costly,
+    // LLM part) does not redo clustering, and integration merges exactly
+    // what was reviewed.
     if let Some(phase_str) = phase {
+        use infer::phase_cache;
+        let gid_dir = ctx.gid_dir.clone();
         match phase_str {
             "clustering" => {
                 eprintln!("Running clustering phase only...");
-                let cluster_result = infer::cluster(&graph, &config.clustering)?;
+                let cluster_result = infer::phase_clustering(&graph, &config)?;
                 eprintln!("✅ Clustering complete: {} communities, codelength={:.3}",
                     cluster_result.metrics.num_communities, cluster_result.metrics.codelength);
-
-                // In phase mode for clustering, output the component nodes
+                let p = phase_cache::write(&gid_dir, "cluster", &graph, &cluster_result)?;
+                eprintln!("cached → {}  (next: --phase labeling)", p.display());
                 let result = infer::InferResult::from_phases(&cluster_result, &infer::LabelingResult::empty());
                 println!("{}", infer::format_output(&result, config.format));
                 return Ok(());
             }
             "labeling" => {
-                eprintln!("Running full pipeline (labeling requires clustering first)...");
-                // Fall through to full run — labeling can't run without clustering
+                let cluster_result: infer::ClusterResult = phase_cache::read(&gid_dir, "cluster", &graph, "clustering")?;
+                eprintln!("Running labeling on the cached clustering ({} communities)...", cluster_result.metrics.num_communities);
+                let result = infer::phase_labeling(&graph, &cluster_result, &config, llm_client.as_ref().map(|c| c as &dyn infer::SimpleLlm)).await?;
+                let p = phase_cache::write(&gid_dir, "infer_result", &graph, &result)?;
+                eprintln!("cached → {}  (next: --phase integration)", p.display());
+                println!("{}", infer::format_output(&result, config.format));
+                return Ok(());
             }
             "integration" => {
-                eprintln!("Running full pipeline then merging...");
-                // Fall through to full run — integration needs results
+                let result: infer::InferResult = phase_cache::read(&gid_dir, "infer_result", &graph, "labeling")?;
+                if dry_run {
+                    println!("{}", infer::format_output(&result, infer::OutputFormat::Yaml));
+                    return Ok(());
+                }
+                let stats = infer::merge_into_graph(&mut graph, &result, true);
+                ctx.save(&graph)?;
+                eprintln!("✅ merged cached result: {} components, {} features, {} edges (batch {})",
+                    stats.components_added, stats.features_added, stats.edges_added, stats.batch_id);
+                return Ok(());
             }
             other => bail!("Unknown phase '{}'. Use: clustering, labeling, integration", other),
         }

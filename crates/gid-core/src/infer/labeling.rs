@@ -178,7 +178,7 @@ pub struct InferredFeature {
 // ── Result types ───────────────────────────────────────────────────────────
 
 /// Token usage tracking for LLM calls.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TokenUsage {
     /// Tokens used for component naming.
     pub naming_tokens: usize,
@@ -189,7 +189,7 @@ pub struct TokenUsage {
 }
 
 /// Complete output of the labeling pipeline.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LabelingResult {
     /// Component labels (names + descriptions) from LLM.
     pub component_labels: Vec<ComponentLabel>,

@@ -1701,6 +1701,9 @@ impl CodeGraph {
     /// The prior code layer: `graph.db` (canonical) → `graph.yml` →
     /// `code-graph.json`. The first source that has code nodes wins.
     fn load_prior_graph(gid_dir: &Path) -> Option<Self> {
+        // A shared project's `.gid/` → its local cache.
+        #[cfg(feature = "sqlite")]
+        let gid_dir = &crate::storage::effective_gid_dir(gid_dir);
         #[cfg(feature = "sqlite")]
         if gid_dir.join("graph.db").is_file() {
             match crate::storage::load_graph_auto(gid_dir, Some(crate::storage::StorageBackend::Sqlite)) {

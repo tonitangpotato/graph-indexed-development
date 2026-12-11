@@ -158,9 +158,44 @@ pub async fn run(
     };
 
     // Step 1: Clustering (always runs)
+    let cluster_result = phase_clustering(effective_graph, config)?;
+
+    if cluster_result.nodes.is_empty() {
+        return Ok(InferResult::empty("No communities detected"));
+    }
+
+    // Step 2: Labeling (conditional on level + LLM availability)
+    let labeling_config = config.labeling.clone().unwrap_or_default();
+    let labeling_result = match config.level {
+        InferLevel::Component => LabelingResult::empty(),
+        InferLevel::Feature | InferLevel::All => {
+            labeling::label(effective_graph, &cluster_result, llm, labeling_config).await?
+        }
+    };
+
+    // Step 3: Build InferResult from both phases
+    tracing::debug!(
+        labels = labeling_result.component_labels.len(),
+        features = labeling_result.features.len(),
+        feature_edges = labeling_result.feature_edges.len(),
+        "Labeling result"
+    );
+    let result = InferResult::from_phases(&cluster_result, &labeling_result);
+    tracing::debug!(
+        components = result.component_nodes.len(),
+        features = result.feature_nodes.len(),
+        edges = result.edges.len(),
+        "InferResult"
+    );
+    Ok(result)
+}
+
+/// Phase 1 alone (`gid infer --phase clustering`): auto-tuned clustering.
+#[cfg(feature = "infomap")]
+pub fn phase_clustering(graph: &Graph, config: &InferConfig) -> Result<ClusterResult> {
     // Auto-tune config if using defaults
     let effective_clustering_config = {
-        let file_count = effective_graph
+        let file_count = graph
             .nodes
             .iter()
             .filter(|n| {
@@ -172,7 +207,7 @@ pub async fn run(
         // If user specified default min_community_size, auto-tune based on graph properties
         if config.clustering.min_community_size == ClusterConfig::default().min_community_size {
             // Build network early to compute density-aware config
-            let (net, _) = clustering::build_network(effective_graph, &config.clustering);
+            let (net, _) = clustering::build_network(graph, &config.clustering);
             let mut auto = clustering::auto_config_with_network(file_count, &net);
             // Preserve user-specified overrides that auto_config doesn't know about.
             // auto_config_with_network only sets min_community_size, hierarchical,
@@ -205,36 +240,63 @@ pub async fn run(
             config.clustering.clone()
         }
     };
-    let cluster_result = clustering::cluster(effective_graph, &effective_clustering_config)?;
+    clustering::cluster(graph, &effective_clustering_config)
+}
 
-    if cluster_result.nodes.is_empty() {
-        return Ok(InferResult::empty("No communities detected"));
-    }
-
-    // Step 2: Labeling (conditional on level + LLM availability)
-    let labeling_config = config.labeling.clone().unwrap_or_default();
+/// Phase 2 alone: labeling over a cached clustering.
+#[cfg(feature = "infomap")]
+pub async fn phase_labeling(graph: &Graph, cluster_result: &ClusterResult, config: &InferConfig, llm: Option<&dyn SimpleLlm>) -> Result<InferResult> {
     let labeling_result = match config.level {
         InferLevel::Component => LabelingResult::empty(),
         InferLevel::Feature | InferLevel::All => {
-            labeling::label(effective_graph, &cluster_result, llm, labeling_config).await?
+            labeling::label(graph, cluster_result, llm, config.labeling.clone().unwrap_or_default()).await?
         }
     };
+    Ok(InferResult::from_phases(cluster_result, &labeling_result))
+}
 
-    // Step 3: Build InferResult from both phases
-    tracing::debug!(
-        labels = labeling_result.component_labels.len(),
-        features = labeling_result.features.len(),
-        feature_edges = labeling_result.feature_edges.len(),
-        "Labeling result"
-    );
-    let result = InferResult::from_phases(&cluster_result, &labeling_result);
-    tracing::debug!(
-        components = result.component_nodes.len(),
-        features = result.feature_nodes.len(),
-        edges = result.edges.len(),
-        "InferResult"
-    );
-    Ok(result)
+/// Intermediate results between `--phase` runs (design §3.5): JSON under
+/// `<gid_dir>/cache/`, not committed (sidecar, excluded by `gid git-setup`).
+/// Each entry records the graph's code-layer fingerprint; a cache from
+/// another code layer is refused instead of silently applied.
+#[cfg(feature = "infomap")]
+pub mod phase_cache {
+    use std::path::{Path, PathBuf};
+    use anyhow::{bail, Context, Result};
+    use serde::{de::DeserializeOwned, Deserialize, Serialize};
+    use crate::graph::Graph;
+
+    #[derive(Serialize, Deserialize)]
+    struct Entry<T> { code_layer: String, value: T }
+
+    fn path(gid_dir: &Path, name: &str) -> PathBuf { gid_dir.join("cache").join(format!("{name}.json")) }
+
+    /// Count + hash of code node ids: changes when the code layer does.
+    pub fn code_layer_key(g: &Graph) -> String {
+        use std::hash::{Hash, Hasher};
+        let mut ids: Vec<&str> = g.nodes.iter().filter(|n| n.node_type.as_deref() == Some("code")).map(|n| n.id.as_str()).collect();
+        ids.sort_unstable();
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        ids.hash(&mut h);
+        format!("{}:{:016x}", ids.len(), h.finish())
+    }
+
+    pub fn write<T: Serialize>(gid_dir: &Path, name: &str, g: &Graph, value: &T) -> Result<PathBuf> {
+        let p = path(gid_dir, name);
+        std::fs::create_dir_all(p.parent().unwrap())?;
+        std::fs::write(&p, serde_json::to_vec(&Entry { code_layer: code_layer_key(g), value })?)?;
+        Ok(p)
+    }
+
+    pub fn read<T: DeserializeOwned>(gid_dir: &Path, name: &str, g: &Graph, made_by: &str) -> Result<T> {
+        let p = path(gid_dir, name);
+        let raw = std::fs::read(&p).with_context(|| format!("no cached {name} at {} — run `gid infer --phase {made_by}` first", p.display()))?;
+        let e: Entry<T> = serde_json::from_slice(&raw).with_context(|| format!("cached {name} at {} is unreadable", p.display()))?;
+        if e.code_layer != code_layer_key(g) {
+            bail!("cached {name} was made from a different code layer (the code was re-extracted since) — run `gid infer --phase {made_by}` again");
+        }
+        Ok(e.value)
+    }
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────
@@ -242,6 +304,26 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// --phase cache: round-trips, and refuses a cache from another code layer.
+    #[cfg(feature = "infomap")]
+    #[test]
+    fn phase_cache_roundtrip_and_code_layer_guard() {
+        let d = tempfile::tempdir().unwrap();
+        let mut g = Graph::default();
+        let mut n = crate::graph::Node::new("func:a.rs:f", "f");
+        n.node_type = Some("code".into());
+        g.add_node(n);
+        phase_cache::write(d.path(), "x", &g, &vec![1u32, 2, 3]).unwrap();
+        let back: Vec<u32> = phase_cache::read(d.path(), "x", &g, "clustering").unwrap();
+        assert_eq!(back, vec![1, 2, 3]);
+        let mut n2 = crate::graph::Node::new("func:b.rs:g", "g");
+        n2.node_type = Some("code".into());
+        g.add_node(n2);
+        let err = phase_cache::read::<Vec<u32>>(d.path(), "x", &g, "clustering").unwrap_err();
+        assert!(err.to_string().contains("different code layer"), "{err}");
+        assert!(phase_cache::read::<Vec<u32>>(d.path(), "missing", &g, "clustering").is_err());
+    }
 
     #[test]
     fn test_infer_level_default() {

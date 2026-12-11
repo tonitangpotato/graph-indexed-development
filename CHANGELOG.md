@@ -6,12 +6,40 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Pre-1.0 minor bumps
 (`0.x.0`) signal breaking changes.
 
-## [0.4.0] — 2026-04-2X (TBD)
+## [0.4.0] — unreleased
 
-The 0.4 release is dominated by **ISS-052** — eliminating the parallel ritual dispatcher
-that lived in rustclaw and re-anchoring all ritual orchestration on `gid_core::V2Executor`
-through a public `RitualHooks` trait. This is a breaking change to the `ritual` feature's
-public surface; embedders need a small migration (see *Migration* below).
+Both crates move to 0.4.0. `gid-dev-cli` was last published as 0.3.1 (2026-04-07), so for CLI
+users this release also contains everything listed under gid-core 0.3.4 below.
+
+### Removed (breaking)
+
+- **`gid_core::unified`** (`build_unified_graph`, `merge_relevant_code`, `link_tasks_to_code`, `UnifiedStats`), deprecated since 0.3.1. Use `unify::codegraph_to_graph_nodes` + `unify::merge_code_layer` (bridge edges are created automatically).
+
+### Added
+
+- **Abstract layer**: component / guard / decision / goal nodes, validated against the code layer; `gid abstract why | confirm | promote | brief`. Task context puts abstract-layer guards first.
+- **Drift detection and fix engine** (`gid validate --strict`; MCP `gid_check_drift`, `fix=true` applies the safe graph-side repairs).
+- **`gid understand`**: resolve a loose reference (id, title, path, name) and show its edges in one call.
+- **`gid infer --phase`** with cached intermediates (clustering, labeling).
+- **Secret redaction** on every node and metadata write; graph.db in git (textconv, three-way merge driver, pre-commit scan; `gid git-setup`).
+- **Shared project graphs**: `remote` feature in gid-core (client: sync.db, outbox, pull/push, conflicts, items beside the graph), and the `gid-server` crate (source only, not published to crates.io).
+- **MCP server**: new tools `gid_add_feature`, `gid_understand`, `gid_why`, `gid_brief`, `gid_validate_abstract`, `gid_check_drift`.
+
+### Changed
+
+- `gid validate --json` prints a single JSON document (abstract-layer problems folded in).
+
+## [0.3.4] — 2026-12-02 (gid-core only)
+
+Packaging fix for 0.3.3: the package included only `.rs` files and dropped the ritual prompt
+`.txt` files that the code `include_str!`s, so 0.3.3 did not build.
+
+0.3.4 was the first gid-core release since 0.3.2, so it carries everything from late April to
+November. It is dominated by **ISS-052** — eliminating the parallel ritual dispatcher that
+lived in rustclaw and re-anchoring all ritual orchestration on `gid_core::V2Executor` through a
+public `RitualHooks` trait. This changed the `ritual` feature's public surface in a patch
+release; embedders need a small migration (see *Migration* below). It should have been a minor
+bump — noted here rather than re-released.
 
 ### Breaking changes — `ritual` feature (gid-core)
 
@@ -79,7 +107,7 @@ public surface; embedders need a small migration (see *Migration* below).
 
 ### Added — non-ritual
 
-- **`gid query impact|deps --confidence`** — confidence-aware traversal that
+- **`gid query impact|deps --min-confidence`** (default 0.8) — confidence-aware traversal that
   exposes per-edge confidence scores in query output. (ISS-035.)
 - **`gid repair`** — graph fix command for foreign-key drift, orphan edges, and
   source-tag normalization. (ISS-032.)
@@ -132,11 +160,11 @@ public surface; embedders need a small migration (see *Migration* below).
 For embedders calling `run_ritual` directly:
 
 ```rust
-// Before (0.3.x):
+// Before (≤ 0.3.2):
 let executor = V2Executor::new(config, notify_fn);
 let final_state = run_ritual(&ritual_id, &executor)?;
 
-// After (0.4.0):
+// After (≥ 0.3.4):
 use std::sync::Arc;
 use gid_core::ritual::{run_ritual, NoopHooks, RitualHooks, V2ExecutorConfig};
 
@@ -162,14 +190,29 @@ RitualEvent::SkillFailed { skill, error } => { ... }
 RitualEvent::SkillFailed { skill, error, reason } => { ... }
 ```
 
+### Also in this release (May–November, previously unlisted)
+
+- **Loop engine** (ISS-069, ISS-087, ISS-088): recursive goal decomposition with seam criteria and evidence probes.
+- **Call graph accuracy** (ISS-093–ISS-101): language servers found off `PATH`, per-language provenance, LSP refinement on by default for every extract path, unresolved calls and value references recorded, identical refined edges merged.
+- **Value flow** (ISS-102, `code_graph::value_flow`, `gid value-flow`): from a diff to the use points of the changed values, Python and Rust.
+- **Storage**: `put_node` upserts instead of `INSERT OR REPLACE` (which dropped edges); incremental `save_graph_diff_to_sqlite`; `init` creates graph.db; history snapshots the backend graph.
+- **Extract / ignore**: one git-semantics ignore answer for extract, `gid ignore` and snapshots; incremental extract reads the prior code layer from graph.db.
+- **Validator**: case-only id mismatches reported and repaired instead of deleted (ISS-061).
+- **code-impact**: changed-file paths resolved to the graph's; an unknown path is an error (ISS-093).
+- **Packaging**: the crate ships only the library (`src/`, README, LICENSE).
+
 ### Notes
 
-- gid-core `V2ExecutorConfig.notify` field remains as a `#[deprecated]` shim for one
-  release to ease migration. It is bridged into `hooks.notify(...)` internally. Removal
-  scheduled for 0.5.0.
-- gid-cli (`gid-dev-cli`) bumps to **0.4.0** to track gid-core's minor.
+- gid-core `V2ExecutorConfig.notify` remains for backward compatibility and is documented as
+  deprecated (no `#[deprecated]` attribute): when `hooks` is set it is ignored; when `hooks` is
+  `None` it is still used for notifications. Removal is planned for a later minor release.
 
 ---
+
+
+## [0.3.3] — 2026-12-02 (gid-core only, yanked)
+
+Did not build from the published package (see 0.3.4).
 
 ## [0.3.2] — 2026-04-20
 

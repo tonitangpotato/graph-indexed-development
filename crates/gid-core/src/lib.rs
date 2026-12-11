@@ -4,7 +4,6 @@ pub mod query;
 pub mod parser;
 pub mod validator;
 pub mod code_graph;
-pub mod unified;
 pub mod unify;
 pub mod working_mem;
 pub mod history;
@@ -26,6 +25,8 @@ pub mod watch;
 pub mod project_registry;
 pub mod artifact;
 pub mod backfill_doc_path;
+pub mod abstract_layer;
+pub mod understand;
 pub mod config;
 pub mod validate;
 pub mod loop_engine;
@@ -60,8 +61,6 @@ pub use code_graph::{
     CallGraphProvenance, CallResolution,
     compute_file_delta,
 };
-#[allow(deprecated)]
-pub use unified::{build_unified_graph, merge_relevant_code, link_tasks_to_code, UnifiedStats};
 pub use working_mem::{
     GidContext, NodeInfo, ErrorType, RiskLevel, ImpactAnalysis, Coverage, apply_coverage,
     ResolvedFiles, resolve_changed_files,

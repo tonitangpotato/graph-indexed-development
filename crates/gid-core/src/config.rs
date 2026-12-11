@@ -50,6 +50,37 @@ pub struct ProjectConfig {
     /// Drift-detection settings (ISS-059).
     #[serde(default)]
     pub drift: DriftConfig,
+
+    /// Ledgers that must mention closed artifacts (ISS-059 §3.4, Layer B).
+    /// Absent → Layer B is skipped.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ledgers: Vec<LedgerConfig>,
+}
+
+/// One ledger file (`CHANGELOG.md`, …) and when an artifact must appear in it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LedgerConfig {
+    pub id: String,
+    /// Relative to the project root.
+    pub path: String,
+    /// Optional regex locating references; the rendered reference must be
+    /// one of its matches.
+    #[serde(default)]
+    pub pattern: Option<String>,
+    pub triggers: Vec<LedgerTrigger>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LedgerTrigger {
+    /// `issue` | `feature`.
+    pub artifact_kind: String,
+    /// Any-of, compared case-insensitively.
+    pub when_status: Vec<String>,
+    /// Any-of; empty = no label filter.
+    #[serde(default)]
+    pub when_labels_any: Vec<String>,
+    /// Template; `{id}` → the artifact id. E.g. `[{id}]`.
+    pub require_reference: String,
 }
 
 /// Drift-detection knobs.
@@ -103,6 +134,12 @@ pub struct CheckToggles {
     /// A.3: artifact frontmatter `status:` differs from the node's status.
     #[serde(default = "default_true")]
     pub a3_status_mismatch: bool,
+    /// A.4: frontmatter relations vs graph edges.
+    #[serde(default = "default_true")]
+    pub a4_relations: bool,
+    /// B: closed artifacts referenced in the configured ledgers.
+    #[serde(default = "default_true")]
+    pub b_ledgers: bool,
 }
 
 impl Default for CheckToggles {
@@ -111,6 +148,8 @@ impl Default for CheckToggles {
             a1_orphan_artifacts: true,
             a2_orphan_nodes: true,
             a3_status_mismatch: true,
+            a4_relations: true,
+            b_ledgers: true,
         }
     }
 }
