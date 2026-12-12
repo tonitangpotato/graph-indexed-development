@@ -3,13 +3,13 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 [![crates.io](https://img.shields.io/crates/v/gid-core.svg)](https://crates.io/crates/gid-core)
 [![npm](https://img.shields.io/npm/v/graph-indexed-development-mcp)](https://www.npmjs.com/package/graph-indexed-development-mcp)
-[![Tests](https://img.shields.io/badge/tests-1%2C080_passing-brightgreen)]()
+[![Tests](https://img.shields.io/badge/tests-1%2C869_passing-brightgreen)]()
 
 **An operating system for AI-driven software development.**
 
 Every AI coding tool fights the same battle: *what context should the agent see?* Cursor dumps entire files. Devin guesses. Copilot Workspace hopes for the best. GID solves this with a code knowledge graph — your codebase as a queryable structure where agents trace dependencies, assess impact, and receive only the precise context they need.
 
-**69,000 lines of Rust. 1,080 tests. Zero hand-waving.**
+**108,000 lines of Rust. 1,869 tests. Zero hand-waving.**
 
 ```
 .gid/graph.yml   ← Like .git/ for version control, but for architecture intelligence
@@ -104,11 +104,22 @@ Task "add-oauth"
 
 ---
 
+## Install
+
+Requires a Rust toolchain ([rustup](https://rustup.rs)).
+
+```bash
+cargo install gid-dev-cli      # installs the `gid` command
+gid --version
+```
+
+From source: `git clone https://github.com/tonitangpotato/graph-indexed-development && cd graph-indexed-development && cargo install --path crates/gid-cli`.
+
+Optional: language servers (`rust-analyzer`, `pyright`, `typescript-language-server`) make call edges exact; without them gid falls back to name matching and says so in its output.
+
 ## Quick Start
 
 ```bash
-# Install
-cargo install gid-dev-cli
 
 # Initialize in your project
 cd your-project
@@ -167,15 +178,15 @@ gid visual --format mermaid  # See the architecture
    (39 cmds)    (TS wrapper)  (cargo add)
 ```
 
-**One implementation. One schema. Everywhere.** The MCP server is an 850-line thin wrapper — it translates MCP tool calls to `gid --json` CLI commands. Zero graph logic duplicated.
+**One implementation. One schema. Everywhere.** The MCP server is a thin wrapper — it translates MCP tool calls to `gid --json` CLI commands. Zero graph logic duplicated.
 
 ## Packages
 
 | Package | Version | Install |
 |---------|---------|---------|
-| [**gid-core**](./crates/gid-core) | v0.3.4 | `cargo add gid-core` |
-| [**gid-dev-cli**](./crates/gid-cli) | v0.3.1 | `cargo install gid-dev-cli` |
-| [**MCP Server**](https://www.npmjs.com/package/graph-indexed-development-mcp) | npm | `npx graph-indexed-development-mcp` |
+| [**gid-core**](./crates/gid-core) | v0.4.0 | `cargo add gid-core` |
+| [**gid-dev-cli**](./crates/gid-cli) | v0.4.0 | `cargo install gid-dev-cli` (installs the `gid` command) |
+| [**MCP Server**](./packages/mcp) | from source (the npm package is behind, see below) | `cd packages/mcp && npm ci && npm run build` |
 
 ### Feature Flags (gid-core)
 
@@ -249,12 +260,18 @@ All commands support `--json` for machine-readable output.
 
 Give any MCP-compatible IDE instant access to your architecture:
 
+The server shells out to the `gid` command, so install that first (see *Install*). The npm package `graph-indexed-development-mcp` is still 1.0.0 and lacks the newer tools; until it is republished, build from source:
+
+```bash
+cd packages/mcp && npm ci && npm run build
+```
+
 ```json
 {
   "mcpServers": {
     "gid": {
-      "command": "npx",
-      "args": ["graph-indexed-development-mcp"]
+      "command": "node",
+      "args": ["/path/to/graph-indexed-development/packages/mcp/dist/index.js"]
     }
   }
 }
@@ -355,7 +372,7 @@ No. The graph engine, code extraction, and impact queries work standalone. The R
 ```
 graph-indexed-development/
 ├── crates/
-│   ├── gid-core/          # Core library (59K lines, 1,080 tests)
+│   ├── gid-core/          # Core library (100K lines)
 │   │   └── src/
 │   │       ├── code_graph/    # tree-sitter extraction (Rust/TS/Python)
 │   │       ├── infer/         # Infomap community detection
