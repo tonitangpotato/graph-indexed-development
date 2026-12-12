@@ -837,13 +837,16 @@ struct Value<'t> {
     keys: Vec<String>,
     /// attr: written as `self.x` (vs `other.x`)
     self_write: bool,
+    /// the calls through which the value entered the functions it is in,
+    /// innermost last: a return goes back to that call only
+    ctx: Vec<N<'t>>,
 }
 
-type VKey = (VKind, String, usize, usize, usize, Vec<String>);
+type VKey = (VKind, String, usize, usize, usize, Vec<String>, Vec<(usize, usize)>);
 
 impl<'t> Value<'t> {
     fn new(kind: VKind, name: impl Into<String>, func: N<'t>, rel: &str, line: usize, via: Vec<String>) -> Self {
-        Value { kind, name: name.into(), func, rel: rel.to_string(), line, via, keys: Vec::new(), self_write: true }
+        Value { kind, name: name.into(), func, rel: rel.to_string(), line, via, keys: Vec::new(), self_write: true, ctx: Vec::new() }
     }
     fn with_keys(mut self, keys: Vec<String>) -> Self {
         self.keys = keys;
@@ -855,10 +858,34 @@ impl<'t> Value<'t> {
     /// value per name and owner.
     fn key(&self) -> VKey {
         let line = if self.kind == VKind::Local { self.line } else { 0 };
-        (self.kind, self.name.clone(), self.func.f, self.func.n.id(), line, self.keys.clone())
+        (self.kind, self.name.clone(), self.func.f, self.func.n.id(), line, self.keys.clone(), self.ctx.iter().map(|c| (c.f, c.n.id())).collect())
     }
     fn candidate(&self) -> bool {
         self.via.iter().any(|s| s.contains("[candidate]"))
+    }
+    /// The value as a callee's parameter, entered from `call` while `from`
+    /// was being followed.
+    fn entered(mut self, from: &Value<'t>, call: N<'t>) -> Self {
+        let mut c = from.ctx.clone();
+        c.push(call);
+        if c.len() > MAX_CTX {
+            c.remove(0);
+        }
+        self.ctx = c;
+        self
+    }
+}
+
+/// Calls remembered per value; past this the outermost is forgotten and a
+/// return from that depth goes back to every caller (sound, less precise).
+const MAX_CTX: usize = 3;
+
+/// A value derived while following `from` is in the same calls, unless it
+/// entered a callee (it carries its own) or went into an attribute (any code
+/// can read it, so its returns are not tied to a call).
+fn inherit_ctx<'t>(nv: &mut Value<'t>, from: &Value<'t>) {
+    if nv.ctx.is_empty() && nv.kind != VKind::Attr {
+        nv.ctx = from.ctx.clone();
     }
 }
 
@@ -1073,6 +1100,12 @@ impl<'t> Index<'t> {
             VKind::Return => {
                 let mut cs: Vec<N<'t>> = self.calls.get(&v.name).cloned().unwrap_or_default();
                 cs.sort_by_key(|c| (c.f, c.n.start_byte()));
+                // entered through a known call: it returns there only
+                if let Some(top) = v.ctx.last() {
+                    if cs.contains(top) {
+                        cs = vec![*top];
+                    }
+                }
                 out.extend(cs.into_iter().map(|c| (c, false)));
             }
             VKind::Param => {
@@ -1427,7 +1460,7 @@ impl<'t> Index<'t> {
 
     /// The value (or a container holding it) is an argument of `call`.
     #[allow(clippy::too_many_arguments)]
-    fn classify_arg(&self, node: N<'t>, call: N<'t>, kw: Option<Option<String>>, _v: &Value<'t>, keys: &[String], via: &[String], at: &str) -> Vec<R<'t>> {
+    fn classify_arg(&self, node: N<'t>, call: N<'t>, kw: Option<Option<String>>, v: &Value<'t>, keys: &[String], via: &[String], at: &str) -> Vec<R<'t>> {
         let Some(f) = call.field("function") else { return Vec::new() };
         let name = self.callee_name(f);
         let nm = name.as_deref().unwrap_or("");
@@ -1471,7 +1504,7 @@ impl<'t> Index<'t> {
                     if let Some(pn) = self.param_for(t.node, call, node, kw.clone()) {
                         let mut pv = via.to_vec();
                         pv.push(format!("→? {}({pn}) [candidate]", t.qual));
-                        res.push(R::Flow(Value::new(VKind::Param, pn, t.node, self.rel(t.node), t.node.line(), pv).with_keys(keys.to_vec())));
+                        res.push(R::Flow(Value::new(VKind::Param, pn, t.node, self.rel(t.node), t.node.line(), pv).with_keys(keys.to_vec()).entered(v, call)));
                     }
                 }
             }
@@ -1481,7 +1514,7 @@ impl<'t> Index<'t> {
                         Some(pn) => {
                             let mut pv = via.to_vec();
                             pv.push(format!("→ {}({pn})", t.qual));
-                            res.push(R::Flow(Value::new(VKind::Param, pn, t.node, self.rel(t.node), t.node.line(), pv).with_keys(keys.to_vec())));
+                            res.push(R::Flow(Value::new(VKind::Param, pn, t.node, self.rel(t.node), t.node.line(), pv).with_keys(keys.to_vec()).entered(v, call)));
                         }
                         None => res.push(R::Lost(format!("{at} argument to {}: parameter not matched (*args/**kwargs)", t.qual))),
                     }
@@ -1731,6 +1764,10 @@ impl<'t> Index<'t> {
                         format!("{at} `.{}` read by name [candidate]", v.name)
                     });
                 }
+                if v.kind == VKind::Return && v.ctx.last() == Some(&node) {
+                    // back at the call it entered through
+                    rv.ctx.pop();
+                }
                 let res = self.classify(n2, &rv, &rest);
                 let res = self.expand_elems(res, &rest, 0);
                 for r in res {
@@ -1739,7 +1776,10 @@ impl<'t> Index<'t> {
                             let src = src.unwrap_or_else(|| rv.clone());
                             uses.push(self.use_point(k, det, &src));
                         }
-                        R::Flow(nv) => work.push_back((nv, d + 1)),
+                        R::Flow(mut nv) => {
+                            inherit_ctx(&mut nv, &rv);
+                            work.push_back((nv, d + 1))
+                        }
                         R::KeyOf(key_var) => {
                             for sub in self.key_selections(&v, &key_var) {
                                 let mut ev = rv.via.clone();
@@ -1753,7 +1793,10 @@ impl<'t> Index<'t> {
                                             let src = src.unwrap_or_else(|| el.clone());
                                             uses.push(self.use_point(k, det, &src));
                                         }
-                                        R::Flow(nv) => work.push_back((nv, d + 1)),
+                                        R::Flow(mut nv) => {
+                                            inherit_ctx(&mut nv, &rv);
+                                            work.push_back((nv, d + 1))
+                                        }
                                         R::Lost(s) => {
                                             lost.insert(s);
                                         }

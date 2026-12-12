@@ -6,6 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Pre-1.0 minor bumps
 (`0.x.0`) signal breaking changes.
 
+## [Unreleased]
+
+### Fixed
+- `gid value-flow`: a value that enters a function through a call now returns to that call only (Rust and Python), instead of to every caller of the function. Each value carries the calls it came through, up to 3 deep; deeper, or when the change starts inside the function, it still returns to every caller. On s3s #403 this cut the candidate uses from 4,376 to 54 and the groups from 281 to 6, with all 32 exact uses kept. On rustledger #269 uses went from 4,614 to 2,808; the 102 exact uses that disappeared had each gone back to a different caller than the one they came in through.
+
 ## [0.4.1] — 2026-12-12
 
 ### Changed

@@ -262,6 +262,41 @@ fn rust_test_code_is_not_followed() {
     assert!(r.uses.iter().all(|u| !u.detail.at.starts_with("src/lib.rs:8")), "{:#?}", r.uses);
 }
 
+#[test]
+fn rust_return_goes_back_to_the_call_it_entered_through() {
+    // `id` is called from two places; the changed value enters at line 6 and
+    // must come back there only, not at the other call (line 10)
+    let d = project(&[(
+        "src/lib.rs",
+        "pub fn id(x: i64) -> i64 {\n    x\n}\n\
+         pub fn a(v: i64) -> i64 {\n    let w = v;\n    let r = id(w);\n    r + 1\n}\n\
+         pub fn b() -> i64 {\n    let k = id(5);\n    k * 2\n}\n",
+    )]);
+    let r = run_rs(d.path(), &diff_adding("src/lib.rs", &[5]));
+    assert!(!uses_at(&r, "src/lib.rs:7").is_empty(), "{:#?}", r.uses);
+    assert!(uses_at(&r, "src/lib.rs:11").is_empty(), "returned to another caller: {:#?}", r.uses);
+    // a change inside the callee has no entry call: every caller sees it
+    let r = run_rs(d.path(), &diff_adding("src/lib.rs", &[2]));
+    assert!(!uses_at(&r, "src/lib.rs:7").is_empty(), "{:#?}", r.uses);
+    assert!(!uses_at(&r, "src/lib.rs:11").is_empty(), "{:#?}", r.uses);
+}
+
+#[test]
+fn python_return_goes_back_to_the_call_it_entered_through() {
+    let d = project(&[(
+        "app.py",
+        "def ident(x):\n    return x\n\
+         def a(v):\n    w = v\n    r = ident(w)\n    return r + 1\n\
+         def b():\n    k = ident(5)\n    return k * 2\n",
+    )]);
+    let r = run(d.path(), &diff_adding("app.py", &[4]));
+    assert!(!uses_at(&r, "app.py:6").is_empty(), "{:#?}", r.uses);
+    assert!(uses_at(&r, "app.py:9").is_empty(), "returned to another caller: {:#?}", r.uses);
+    let r = run(d.path(), &diff_adding("app.py", &[2]));
+    assert!(!uses_at(&r, "app.py:6").is_empty(), "{:#?}", r.uses);
+    assert!(!uses_at(&r, "app.py:9").is_empty(), "{:#?}", r.uses);
+}
+
 // ── criteria v3: removed producers, changed types ──────────────────────────
 
 /// A real unified diff from a base and pr text of one file.
