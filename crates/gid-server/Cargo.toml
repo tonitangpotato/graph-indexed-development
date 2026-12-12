@@ -33,3 +33,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 gid-core = { path = "../gid-core", features = ["remote"] }
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
 tempfile = "3"
+
+[package.metadata.dist]
+# source only for now; no prebuilt binaries
+dist = false

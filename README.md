@@ -106,14 +106,16 @@ Task "add-oauth"
 
 ## Install
 
-Requires a Rust toolchain ([rustup](https://rustup.rs)).
+Prebuilt binary (macOS arm64 / x86_64, Linux x86_64 / arm64 — no Rust needed):
 
 ```bash
-cargo install gid-dev-cli      # installs the `gid` command
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/tonitangpotato/graph-indexed-development/releases/latest/download/gid-dev-cli-installer.sh | sh
 gid --version
 ```
 
-From source: `git clone https://github.com/tonitangpotato/graph-indexed-development && cd graph-indexed-development && cargo install --path crates/gid-cli`.
+The installer puts `gid` in `~/.local/bin` (or `$XDG_BIN_HOME`). Binaries and checksums are also on the [Releases](https://github.com/tonitangpotato/graph-indexed-development/releases) page. Windows: use WSL (the LSP daemon uses Unix sockets).
+
+With a Rust toolchain: `cargo install gid-dev-cli` (or `cargo binstall gid-dev-cli` to fetch the prebuilt binary). From source: `git clone https://github.com/tonitangpotato/graph-indexed-development && cd graph-indexed-development && cargo install --path crates/gid-cli`.
 
 Optional: language servers (`rust-analyzer`, `pyright`, `typescript-language-server`) make call edges exact; without them gid falls back to name matching and says so in its output.
 
@@ -184,8 +186,8 @@ gid visual --format mermaid  # See the architecture
 
 | Package | Version | Install |
 |---------|---------|---------|
-| [**gid-core**](./crates/gid-core) | v0.4.0 | `cargo add gid-core` |
-| [**gid-dev-cli**](./crates/gid-cli) | v0.4.0 | `cargo install gid-dev-cli` (installs the `gid` command) |
+| [**gid-core**](./crates/gid-core) | v0.4.1 | `cargo add gid-core` |
+| [**gid-dev-cli**](./crates/gid-cli) | v0.4.1 | installer above, or `cargo install gid-dev-cli` (the `gid` command) |
 | [**MCP Server**](./packages/mcp) | from source (the npm package is behind, see below) | `cd packages/mcp && npm ci && npm run build` |
 
 ### Feature Flags (gid-core)

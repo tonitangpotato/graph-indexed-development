@@ -6,7 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Pre-1.0 minor bumps
 (`0.x.0`) signal breaking changes.
 
-## [0.4.0] — unreleased
+## [0.4.1] — unreleased
+
+### Changed
+
+- gid-core's `reqwest` uses rustls instead of the system OpenSSL (`default-features = false, features = ["json", "rustls-tls"]`). No API change. Lets the `gid` binary build fully static on Linux (musl).
+
+### Added
+
+- Prebuilt `gid` binaries on GitHub Releases (macOS arm64 / x86_64, Linux x86_64 / arm64 static) and a shell installer — no Rust toolchain needed. Windows is not built: `lsp_daemon` uses Unix sockets; use WSL.
+
+## [0.4.0] — 2026-12-12
 
 Both crates move to 0.4.0. `gid-dev-cli` was last published as 0.3.1 (2026-04-07), so for CLI
 users this release also contains everything listed under gid-core 0.3.4 below.
