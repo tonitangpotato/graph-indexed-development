@@ -6,7 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Pre-1.0 minor bumps
 (`0.x.0`) signal breaking changes.
 
-## [0.4.1] — unreleased
+## [0.4.1] — 2026-12-12
 
 ### Changed
 
